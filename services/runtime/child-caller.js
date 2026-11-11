@@ -67,6 +67,30 @@ function getServicePortFromStep(stepNameOrServiceName) {
   return port;
 }
 
+function reportServiceTraffic(serviceName, responseTime, isError = false) {
+  const mainServerPort = process.env.MAIN_SERVER_PORT || process.env.PORT || 8080;
+  const payload = JSON.stringify({
+    serviceName,
+    responseTime,
+    isError
+  });
+
+  const req = http.request({
+    hostname: '127.0.0.1',
+    port: mainServerPort,
+    path: '/api/admin/services/traffic',
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(payload)
+    },
+    timeout: 2000
+  }, () => {});
+
+  req.on('error', () => {});
+  req.end(payload);
+}
+
 function callService(serviceName, payload, headers = {}, overridePort) {
   return new Promise((resolve, reject) => {
     // Use overridePort if provided, else hash-based mapping
@@ -126,11 +150,13 @@ function callService(serviceName, payload, headers = {}, overridePort) {
         k.toLowerCase().includes('dynatrace')
       ));
     
+    const startedAt = Date.now();
     const req = http.request(options, (res) => {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', (c) => (body += c));
       res.on('end', () => {
+        reportServiceTraffic(serviceName, Date.now() - startedAt, res.statusCode >= 400);
         try { 
           const result = body ? JSON.parse(body) : {};
           console.log(`✅ [${serviceName}] Service call completed with trace propagation`);
@@ -142,6 +168,7 @@ function callService(serviceName, payload, headers = {}, overridePort) {
       });
     });
     req.on('error', (err) => {
+      reportServiceTraffic(serviceName, Date.now() - startedAt, true);
       console.error(`❌ [${serviceName}] Service call failed:`, err.message);
       reject(err);
     });

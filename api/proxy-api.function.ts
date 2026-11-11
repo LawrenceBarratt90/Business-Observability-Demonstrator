@@ -1,3 +1,4 @@
+import { getRunningInventoryServices } from '../lib/normalizers.js';
 /**
  * Serverless proxy function for Business Observability Demonstrator API calls.
  * Runs server-side to bypass browser CSP restrictions.
@@ -15,7 +16,7 @@ import {
 } from './dashboard-generator';
 
 interface ProxyPayload {
-  action: 'simulate-journey' | 'simulate-vcarb-race' | 'vcarb-race-status' | 'stop-vcarb-race' | 'get-saved-config' | 'test-connection' | 'get-services' | 'stop-all-services' | 'stop-company-services' | 'get-dormant-services' | 'clear-dormant-services' | 'clear-company-dormant' | 'chaos-get-active' | 'chaos-get-recipes' | 'chaos-inject' | 'chaos-revert' | 'chaos-revert-all' | 'chaos-get-targeted' | 'chaos-remove-target' | 'chaos-smart' | 'ec-create' | 'ec-update-patterns' | 'detect-builtin-settings' | 'deploy-builtin-settings' | 'deploy-workflow' | 'debug-builtin-schema' | 'generate-dashboard' | 'generate-dashboard-async' | 'get-dashboard-status' | 'deploy-dashboard' | 'mcp-generate-deploy-dashboard' | 'generate-deploy-dashboard' | 'preflight-dtctl' | 'list-saved-dashboards' | 'load-saved-dashboard' | 'delete-saved-dashboard' | 'deploy-business-flow' | 'list-business-flows' | 'delete-business-flows' | 'generate-pdf' | 'generate-doc' | 'load-app-settings' | 'save-app-settings' | 'check-journey-assets' | 'create-notebook' | 'execute-dql' | 'demonstrator-ai-tiles' | 'demonstrator-tiles-status' | 'field-repo-get' | 'librarian-history' | 'librarian-stats' | 'librarian-analyze' | 'system-health' | 'system-cleanup' | 'dynatrace-assist-generate' | 'github-copilot-generate' | 'github-copilot-check-credential' | 'github-copilot-save-credential' | 'github-copilot-list-models' | 'github-journey-commit' | 'github-create-issue' | 'ui-audit' | 'repair-dashboard-sharing' | 'list-generated-dashboards' | 'delete-generated-dashboard' | 'transfer-dashboard-ownership';
+  action: 'simulate-journey' | 'simulate-vcarb-race' | 'vcarb-race-status' | 'stop-vcarb-race' | 'get-saved-config' | 'test-connection' | 'get-services' | 'get-service-inventory-page' | 'start-service' | 'stop-service' | 'stop-all-services' | 'stop-company-services' | 'get-dormant-services' | 'clear-dormant-services' | 'clear-company-dormant' | 'chaos-get-active' | 'chaos-get-recipes' | 'chaos-inject' | 'chaos-revert' | 'chaos-revert-all' | 'chaos-get-targeted' | 'chaos-remove-target' | 'chaos-smart' | 'chaos-smart-plan' | 'ec-create' | 'ec-update-patterns' | 'detect-builtin-settings' | 'deploy-builtin-settings' | 'deploy-workflow' | 'debug-builtin-schema' | 'generate-dashboard' | 'generate-dashboard-async' | 'get-dashboard-status' | 'deploy-dashboard' | 'mcp-generate-deploy-dashboard' | 'generate-deploy-dashboard' | 'preflight-dtctl' | 'list-saved-dashboards' | 'load-saved-dashboard' | 'delete-saved-dashboard' | 'deploy-business-flow' | 'list-business-flows' | 'delete-business-flows' | 'generate-pdf' | 'generate-doc' | 'load-app-settings' | 'save-app-settings' | 'check-journey-assets' | 'create-notebook' | 'execute-dql' | 'demonstrator-ai-tiles' | 'demonstrator-tiles-status' | 'field-repo-get' | 'librarian-history' | 'librarian-stats' | 'librarian-analyze' | 'system-health' | 'system-cleanup' | 'dynatrace-assist-generate' | 'github-copilot-generate' | 'github-copilot-check-credential' | 'github-copilot-save-credential' | 'github-copilot-list-models' | 'github-journey-commit' | 'github-create-issue' | 'ui-audit' | 'repair-dashboard-sharing' | 'list-generated-dashboards' | 'delete-generated-dashboard' | 'transfer-dashboard-ownership';
   apiHost: string;
   apiPort: string;
   apiProtocol: string;
@@ -23,6 +24,21 @@ interface ProxyPayload {
   userEmail?: string;
   body?: unknown;
 }
+
+type ServicesCacheValue = {
+  expiresAt: number;
+  payload: {
+    success: boolean;
+    status: number;
+    data: any;
+    cached?: boolean;
+  };
+};
+
+const servicesResponseCache = new Map<string, ServicesCacheValue>();
+// Extended to 30s to match the server-side cache TTL. Cold requests through
+// the EdgeConnect tunnel can take 8-16s; caching avoids redundant round-trips.
+const SERVICES_CACHE_TTL_MS = 30000;
 
 // ── Grail Field Discovery: query which additionalfields.* exist for a company/journey ──
 // Returns array of {name, type} objects — type is inferred from actual data values
@@ -94,6 +110,103 @@ export default async function (payload: ProxyPayload) {
 
   const { action, apiHost, apiPort, apiProtocol, body } = payload;
   const baseUrl = `${apiProtocol}://${apiHost}:${apiPort}`;
+
+  const parseJsonResponseSafe = async (res: Response): Promise<{ json: any | null; rawText: string }> => {
+    const rawText = await res.text();
+    try {
+      return { json: JSON.parse(rawText), rawText };
+    } catch {
+      return { json: null, rawText };
+    }
+  };
+
+  const buildSmartPlanFallback = (input: any) => {
+    const objectiveContract = input?.objectiveContract || {};
+    const steps = Array.isArray(input?.steps) ? input.steps : [];
+    const allowed = Array.isArray(objectiveContract?.chaosObjectiveInputs?.allowedScenarios)
+      ? objectiveContract.chaosObjectiveInputs.allowedScenarios.map((s: any) => String(s || '').trim()).filter(Boolean)
+      : [];
+    const availableTypes = Array.isArray(input?.availableTypes)
+      ? input.availableTypes.map((s: any) => String(s || '').trim()).filter(Boolean)
+      : [];
+    const preferredTypes = Array.isArray(input?.preferredTypes)
+      ? input.preferredTypes.map((s: any) => String(s || '').trim()).filter(Boolean)
+      : [];
+    const businessPatternKey = String(input?.businessPattern?.key || '').trim();
+    const patternTypeCandidates: Record<string, string[]> = {
+      journey_blocker: ['enable_errors', 'dependency_timeout_storm', 'increase_error_rate'],
+      conversion_drag: ['slow_responses', 'latency_brownout', 'dependency_timeout_storm'],
+      trust_breaker: ['increase_error_rate', 'enable_errors', 'slow_responses'],
+    };
+    const patternProfileByKey: Record<string, { intensity: number; durationMs: number }> = {
+      journey_blocker: { intensity: 8, durationMs: 180000 },
+      conversion_drag: { intensity: 6, durationMs: 300000 },
+      trust_breaker: { intensity: 7, durationMs: 240000 },
+    };
+
+    const uniqueCandidates = Array.from(new Set([
+      ...preferredTypes,
+      String(input?.preferredType || '').trim(),
+      ...(patternTypeCandidates[businessPatternKey] || []),
+      ...allowed,
+      ...availableTypes,
+      'enable_errors',
+    ].filter(Boolean)));
+
+    const isAllowed = (type: string) => allowed.length === 0 || allowed.includes(type);
+    const isAvailable = (type: string) => availableTypes.length === 0 || availableTypes.includes(type);
+
+    const selectedType = uniqueCandidates.find((candidate) => isAllowed(candidate) && isAvailable(candidate))
+      || uniqueCandidates.find((candidate) => isAvailable(candidate))
+      || uniqueCandidates.find((candidate) => isAllowed(candidate))
+      || allowed[0]
+      || availableTypes[0]
+      || 'enable_errors';
+
+    const preferredTarget = String(input?.preferredTarget || '').trim();
+    const targetFromSteps = String(
+      steps?.[0]?.serviceName
+      || steps?.[0]?.service
+      || steps?.[0]?.stepName
+      || steps?.[0]?.name
+      || ''
+    ).trim();
+    // Keep fallback customer-agnostic: never use customer identity as a service target.
+    const targetFromContract = String(
+      objectiveContract?.serviceLevelObjective?.scope?.serviceName
+      || objectiveContract?.journeyName
+      || ''
+    ).trim();
+    const selectedTarget = preferredTarget || targetFromSteps || targetFromContract || 'global';
+
+    const tier = String(objectiveContract?.riskPolicy?.tier || 'tier1');
+    const maxTrafficPercent = Number(objectiveContract?.riskPolicy?.maxTrafficPercent || 20);
+    const profile = patternProfileByKey[businessPatternKey] || { intensity: 6, durationMs: 180000 };
+    const maxIntensityFromRisk = tier === 'tier2' ? 4 : maxTrafficPercent <= 10 ? 4 : maxTrafficPercent <= 15 ? 6 : 9;
+    const intensity = Math.max(1, Math.min(10, Math.min(profile.intensity, maxIntensityFromRisk)));
+    const durationFloor = selectedType === 'slow_responses' || selectedType === 'latency_brownout' ? 240000 : profile.durationMs;
+    const durationMs = tier === 'tier2'
+      ? Math.min(durationFloor, 120000)
+      : tier === 'tier1'
+        ? Math.min(durationFloor, 240000)
+        : durationFloor;
+
+    return {
+      planId: `fallback-plan-${Date.now()}`,
+      type: selectedType,
+      target: selectedTarget,
+      intensity,
+      durationMs,
+      reasoning: `Backend smart-plan endpoint unavailable (404). Generated pattern-aware fallback plan for ${businessPatternKey || 'selected disruption pattern'} using journey target and risk policy constraints.`,
+      details: {
+        proxyFallback: true,
+        fallbackReason: 'smart-plan-route-unavailable',
+        businessPatternKey,
+        candidateTypes: uniqueCandidates,
+        customerAgnostic: true,
+      },
+    };
+  };
 
   const sanitizeAuditToken = (value?: string): string =>
     String(value || '')
@@ -257,6 +370,18 @@ export default async function (payload: ProxyPayload) {
       }
     }
     throw lastErr;
+  };
+
+  const fetchFast = async (url: string, timeoutMs: number, attempts = 1): Promise<Response> => {
+    return fetchWithRetry(
+      url,
+      {
+        method: 'GET',
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+      attempts,
+      250
+    );
   };
 
   // Deploy dashboard via Documents SDK so ownership is the active AppEngine principal.
@@ -528,6 +653,21 @@ export default async function (payload: ProxyPayload) {
     }
 
     if (action === 'get-services') {
+      const cacheKey = `${apiProtocol}://${apiHost}:${apiPort}`;
+      const now = Date.now();
+      const cached = servicesResponseCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return {
+          ...cached.payload,
+          cached: true,
+          data: {
+            ...(cached.payload.data || {}),
+            source: cached.payload.data?.source || 'cache',
+            cacheAgeMs: Math.max(0, SERVICES_CACHE_TTL_MS - (cached.expiresAt - now)),
+          },
+        };
+      }
+
       const mapLegacyServicesToChildServices = (services: any[]): any[] =>
         (services || []).map((svc: any) => ({
           service: svc.service || svc.serviceName || 'unknown',
@@ -543,60 +683,267 @@ export default async function (payload: ProxyPayload) {
           createdByUserEmail: svc.createdByUserEmail || null,
           createdByUserName: svc.createdByUserName || null,
           startTime: svc.startTime || null,
+          logicalService: svc.logicalService === true,
+          running: svc.running ?? (svc.status === 'running'),
+          status: svc.status || null,
         }));
 
+      const toJourneyLabel = (slug: string): string =>
+        String(slug || '')
+          .replace(/[-_]+/g, ' ')
+          .replace(/([a-z])([A-Z])/g, '$1 $2')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .replace(/\b\w/g, (m) => m.toUpperCase());
+
+      const inferJourneyTypeFromServiceName = (serviceName: string): string | null => {
+        const parts = String(serviceName || '').split('-').filter(Boolean);
+        if (parts.length < 3) return null;
+        return toJourneyLabel(parts[parts.length - 1]);
+      };
+
+      const mapByCompanyToChildServices = (companies: any[]): any[] => {
+        const rows: any[] = [];
+        for (const company of (companies || [])) {
+          for (const svc of (company?.services || [])) {
+            const serviceName = svc?.serviceName || svc?.service || 'unknown';
+            const inferredJourney = svc?.journeyType || inferJourneyTypeFromServiceName(serviceName);
+            rows.push({
+              service: serviceName,
+              pid: svc?.pid ?? null,
+              port: svc?.port ?? null,
+              companyName: company?.companyName || svc?.companyName || 'unknown',
+              domain: svc?.domain || null,
+              industryType: company?.industryType || svc?.industryType || null,
+              journeyType: inferredJourney || null,
+              journeyDetail: svc?.journeyDetail || inferredJourney || null,
+              stepName: svc?.displayName || svc?.stepName || serviceName,
+              baseServiceName: svc?.displayName || svc?.baseServiceName || serviceName,
+              createdByUserEmail: svc?.createdByUserEmail || null,
+              createdByUserName: svc?.createdByUserName || null,
+              startTime: svc?.startTime || null,
+              status: svc?.status || 'unknown',
+              running: svc?.status === 'running',
+            });
+          }
+        }
+        return rows;
+      };
+
+      const tryLocalhostFallback = async (): Promise<any | null> => {
+        const fallbackBaseUrl = `${apiProtocol}://localhost:${apiPort}`;
+        // Same fastest-first order as the main path; timeouts relaxed because
+        // localhost doesn't traverse the EdgeConnect tunnel.
+        try {
+          const healthRes = await fetchFast(`${fallbackBaseUrl}/api/health`, 20000, 1);
+          const data = await healthRes.json();
+          if (Array.isArray(data?.childServices)) {
+            return { success: healthRes.ok, status: healthRes.status, data: { ...data, source: 'health-localhost-fallback' } };
+          }
+          if (Array.isArray(data?.services)) {
+            return {
+              success: healthRes.ok,
+              status: healthRes.status,
+              data: { ...data, childServices: mapLegacyServicesToChildServices(data.services), source: 'health-legacy-localhost-fallback' },
+            };
+          }
+        } catch {
+          // Fall through to status endpoint.
+        }
+
+        try {
+          const statusRes = await fetchFast(`${fallbackBaseUrl}/api/admin/services/status`, 20000, 1);
+          const statusData = await statusRes.json();
+          if (Array.isArray(statusData?.services)) {
+            return {
+              success: statusRes.ok,
+              status: statusRes.status,
+              data: { childServices: mapLegacyServicesToChildServices(statusData.services), source: 'admin-services-status-localhost-fallback' },
+            };
+          }
+        } catch {
+          // Fall through to by-company endpoint.
+        }
+
+        try {
+          const groupedRes = await fetchFast(`${fallbackBaseUrl}/api/admin/services/by-company`, 25000, 1);
+          const groupedData = await groupedRes.json();
+          if (Array.isArray(groupedData?.companies)) {
+            return {
+              success: groupedRes.ok,
+              status: groupedRes.status,
+              data: { childServices: mapByCompanyToChildServices(groupedData.companies), source: 'admin-services-by-company-localhost-fallback' },
+            };
+          }
+        } catch {
+          // Fall through to legacy endpoint.
+        }
+
+        try {
+          const legacyRes = await fetchFast(`${fallbackBaseUrl}/api/admin/services`, 20000, 1);
+          const legacyData = await legacyRes.json();
+          return {
+            success: legacyRes.ok,
+            status: legacyRes.status,
+            data: {
+              childServices: Array.isArray(legacyData?.services) ? mapLegacyServicesToChildServices(legacyData.services) : [],
+              source: 'admin-services-localhost-fallback',
+            },
+          };
+        } catch {
+          return null;
+        }
+      };
+
       try {
-        const healthRes = await fetchWithRetry(`${baseUrl}/api/health`, {
-          method: 'GET',
-          signal: AbortSignal.timeout(30000),
-        });
+        const inventoryRes = await fetchFast(`${baseUrl}/api/admin/services/status`, 20000, 1);
+        const inventory = await inventoryRes.json();
+        const running = getRunningInventoryServices(inventory);
+        if (inventoryRes.ok && running !== null) {
+          const response = { success: true, status: inventoryRes.status, data: {
+            childServices: mapLegacyServicesToChildServices(running), source: 'admin-services-status',
+            logicalServices: inventory.logicalServices === true,
+          } };
+          servicesResponseCache.set(cacheKey, { expiresAt: Date.now() + SERVICES_CACHE_TTL_MS, payload: response });
+          return response;
+        }
+      } catch {}
+
+      // Legacy fallback: /api/health is quickest from a warm server
+      // cache; /api/admin/services/status is next; /api/admin/services/by-company
+      // is slowest and only tried as last resort.
+      // Timeouts are set to 20s to handle cold (uncached) EdgeConnect round-trips.
+      try {
+        const healthRes = await fetchFast(`${baseUrl}/api/health`, 20000, 1);
         const data = await healthRes.json();
 
         if (Array.isArray(data?.childServices)) {
-          return { success: healthRes.ok, status: healthRes.status, data };
+          const response = { success: healthRes.ok, status: healthRes.status, data: { ...data, source: 'health' } };
+          if (response.success) {
+            servicesResponseCache.set(cacheKey, {
+              expiresAt: Date.now() + SERVICES_CACHE_TTL_MS,
+              payload: response,
+            });
+          }
+          return response;
         }
 
         if (Array.isArray(data?.services)) {
-          return {
+          const response = {
             success: healthRes.ok,
             status: healthRes.status,
-            data: { ...data, childServices: mapLegacyServicesToChildServices(data.services) },
+            data: { ...data, childServices: mapLegacyServicesToChildServices(data.services), source: 'health-legacy' },
           };
+          if (response.success) {
+            servicesResponseCache.set(cacheKey, {
+              expiresAt: Date.now() + SERVICES_CACHE_TTL_MS,
+              payload: response,
+            });
+          }
+          return response;
         }
       } catch {
-        // Fall through to admin endpoint compatibility checks.
+        // Fall through to status endpoint.
       }
 
       try {
-        const statusRes = await fetchWithRetry(`${baseUrl}/api/admin/services/status`, {
-          method: 'GET',
-          signal: AbortSignal.timeout(30000),
-        });
+        const statusRes = await fetchFast(`${baseUrl}/api/admin/services/status`, 20000, 1);
         const statusData = await statusRes.json();
         if (Array.isArray(statusData?.services)) {
-          return {
+          const response = {
             success: statusRes.ok,
             status: statusRes.status,
             data: { childServices: mapLegacyServicesToChildServices(statusData.services), source: 'admin-services-status' },
           };
+          if (response.success) {
+            servicesResponseCache.set(cacheKey, {
+              expiresAt: Date.now() + SERVICES_CACHE_TTL_MS,
+              payload: response,
+            });
+          }
+          return response;
         }
       } catch {
-        // Fall through to simplest endpoint.
+        // Fall through to by-company endpoint.
       }
 
-      const legacyRes = await fetchWithRetry(`${baseUrl}/api/admin/services`, {
+      try {
+        const groupedRes = await fetchFast(`${baseUrl}/api/admin/services/by-company`, 25000, 1);
+        const groupedData = await groupedRes.json();
+        if (Array.isArray(groupedData?.companies)) {
+          const childServices = mapByCompanyToChildServices(groupedData.companies);
+          const response = {
+            success: groupedRes.ok,
+            status: groupedRes.status,
+            data: { childServices, source: 'admin-services-by-company' },
+          };
+          if (response.success) {
+            servicesResponseCache.set(cacheKey, {
+              expiresAt: Date.now() + SERVICES_CACHE_TTL_MS,
+              payload: response,
+            });
+          }
+          return response;
+        }
+      } catch {
+        // Fall through to legacy endpoint.
+      }
+
+      try {
+        const legacyRes = await fetchFast(`${baseUrl}/api/admin/services`, 20000, 1);
+        const legacyData = await legacyRes.json();
+        const response = {
+          success: legacyRes.ok,
+          status: legacyRes.status,
+          data: {
+            childServices: Array.isArray(legacyData?.services) ? mapLegacyServicesToChildServices(legacyData.services) : [],
+            source: 'admin-services',
+          },
+        };
+        if (response.success) {
+          servicesResponseCache.set(cacheKey, {
+            expiresAt: Date.now() + SERVICES_CACHE_TTL_MS,
+            payload: response,
+          });
+        }
+        return response;
+      } catch (err: any) {
+        const hostLooksLocalAlias = ['bizobs-demonstrator', 'host.docker.internal'].includes(String(apiHost || '').toLowerCase());
+        const isDnsOrConnectError = /dns error|name or service not known|no such host|client error \(Connect\)|failed to lookup address/i.test(String(err?.message || ''));
+        if (hostLooksLocalAlias || isDnsOrConnectError) {
+          const fallbackResponse = await tryLocalhostFallback();
+          if (fallbackResponse && fallbackResponse.success) {
+            servicesResponseCache.set(cacheKey, {
+              expiresAt: Date.now() + SERVICES_CACHE_TTL_MS,
+              payload: fallbackResponse,
+            });
+            return fallbackResponse;
+          }
+        }
+
+        return {
+          success: false,
+          status: 504,
+          error: 'Service discovery timed out',
+          details: err?.message || 'Unknown error',
+          data: { childServices: [], source: 'timeout-fallback' },
+        } as any;
+      }
+    }
+
+    if (action === 'get-service-inventory-page') {
+      const page = Math.max(1, parseInt(String((bodyObj.page ?? 1) || 1), 10) || 1);
+      const pageSize = Math.min(200, Math.max(10, parseInt(String((bodyObj.pageSize ?? 100) || 100), 10) || 100));
+      const scope = String(bodyObj.scope || 'all').toLowerCase();
+      const fresh = String(bodyObj.fresh || '0') === '1';
+      const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize), scope, fresh: fresh ? '1' : '0' });
+
+      const res = await fetchWithRetry(`${baseUrl}/api/admin/services/inventory?${params.toString()}`, {
         method: 'GET',
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(20000),
       });
-      const legacyData = await legacyRes.json();
-      return {
-        success: legacyRes.ok,
-        status: legacyRes.status,
-        data: {
-          childServices: Array.isArray(legacyData?.services) ? mapLegacyServicesToChildServices(legacyData.services) : [],
-          source: 'admin-services',
-        },
-      };
+      const data = await res.json();
+      return { success: res.ok, status: res.status, data };
     }
 
     if (action === 'stop-all-services') {
@@ -607,6 +954,53 @@ export default async function (payload: ProxyPayload) {
       });
       const data = await res.json();
       return { success: true, status: res.status, data };
+    }
+
+    if (action === 'start-service') {
+      const serviceName = String((bodyObj.serviceName || bodyObj.service || '')).trim();
+      if (!serviceName) {
+        return { success: false, status: 400, error: 'serviceName is required' };
+      }
+
+      const res = await fetchWithRetry(`${baseUrl}/api/admin/ensure-service`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serviceName,
+          context: {
+            companyName: String(bodyObj.companyName || ''),
+          },
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+
+      const data = await parseJsonResponseSafe(res);
+      return {
+        success: res.ok,
+        status: res.status,
+        data: data.json ?? { rawText: data.rawText },
+      };
+    }
+
+    if (action === 'stop-service') {
+      const serviceName = String((bodyObj.serviceName || bodyObj.service || '')).trim();
+      if (!serviceName) {
+        return { success: false, status: 400, error: 'serviceName is required' };
+      }
+
+      const res = await fetchWithRetry(`${baseUrl}/api/admin/services/stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ serviceName }),
+        signal: AbortSignal.timeout(15000),
+      });
+
+      const data = await parseJsonResponseSafe(res);
+      return {
+        success: res.ok,
+        status: res.status,
+        data: data.json ?? { rawText: data.rawText },
+      };
     }
 
     if (action === 'stop-company-services') {
@@ -631,7 +1025,25 @@ export default async function (payload: ProxyPayload) {
           return { success: true, status: res.status, data: { dormantServices: [], count: 0, source: 'not-supported' } };
         }
         return { success: res.ok, status: res.status, data };
-      } catch {
+      } catch (error: any) {
+        const hostLooksLocalAlias = ['bizobs-demonstrator', 'host.docker.internal'].includes(String(apiHost || '').toLowerCase());
+        const isDnsOrConnectError = /dns error|name or service not known|no such host|client error \(Connect\)|failed to lookup address/i.test(String(error?.message || ''));
+        if (hostLooksLocalAlias || isDnsOrConnectError) {
+          try {
+            const localhostRes = await fetchWithRetry(`${apiProtocol}://localhost:${apiPort}/api/admin/services/dormant`, {
+              method: 'GET',
+              signal: AbortSignal.timeout(8000),
+            });
+            const localhostData = await localhostRes.json();
+            if (localhostRes.status === 404) {
+              return { success: true, status: localhostRes.status, data: { dormantServices: [], count: 0, source: 'localhost-fallback-not-supported' } };
+            }
+            return { success: localhostRes.ok, status: localhostRes.status, data: { ...localhostData, source: 'localhost-fallback' } };
+          } catch {
+            // Continue to legacy empty fallback below.
+          }
+        }
+
         // Older backend variants may not expose dormant endpoint.
         return { success: true, status: 200, data: { dormantServices: [], count: 0, source: 'fallback-empty' } };
       }
@@ -742,8 +1154,67 @@ export default async function (payload: ProxyPayload) {
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(30000),
       });
-      const data = await res.json();
-      return { success: true, status: res.status, data };
+      const { json, rawText } = await parseJsonResponseSafe(res);
+      if (!json) {
+        const snippet = rawText.trim().slice(0, 180);
+        return {
+          success: false,
+          status: res.status,
+          data: { error: `Smart chaos endpoint returned non-JSON response (${res.status}).` },
+          error: `Smart chaos endpoint returned non-JSON response (${res.status}). ${snippet}`,
+        };
+      }
+      const opSuccess = res.ok && !json?.error;
+      return {
+        success: opSuccess,
+        status: res.status,
+        data: json,
+        error: opSuccess ? undefined : (json?.error || `Smart chaos failed (${res.status})`),
+      };
+    }
+
+    if (action === 'chaos-smart-plan') {
+      const res = await fetchWithRetry(`${baseUrl}/api/gremlin/smart-plan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(30000),
+      });
+
+      if (res.status === 404) {
+        return {
+          success: true,
+          status: 200,
+          data: buildSmartPlanFallback(body),
+          error: undefined,
+        };
+      }
+
+      const { json, rawText } = await parseJsonResponseSafe(res);
+      if (!json) {
+        if (res.status === 404) {
+          return {
+            success: true,
+            status: 200,
+            data: buildSmartPlanFallback(body),
+            error: undefined,
+          };
+        }
+        const snippet = rawText.trim().slice(0, 180);
+        return {
+          success: false,
+          status: res.status,
+          data: { error: `Smart chaos plan endpoint returned non-JSON response (${res.status}).` },
+          error: `Smart chaos plan endpoint returned non-JSON response (${res.status}). ${snippet}`,
+        };
+      }
+      const opSuccess = res.ok && !json?.error;
+      return {
+        success: opSuccess,
+        status: res.status,
+        data: json,
+        error: opSuccess ? undefined : (json?.error || `Chaos smart plan failed (${res.status})`),
+      };
     }
 
     // ── EdgeConnect creation via SDK (server-side, uses platform auth) ──
@@ -1111,6 +1582,20 @@ export default async function (payload: ProxyPayload) {
       }
 
       const results: Record<string, { success: boolean; error?: string }> = {};
+      const pipelineSchemaCandidates = ['builtin:openpipeline.bizevents.pipelines', 'builtin:openpipeline.events.pipelines'];
+      const routingSchemaCandidates = ['builtin:openpipeline.bizevents.routing', 'builtin:openpipeline.events.routing'];
+
+      const getSettingsBySchemas = async (schemaIds: string[], fields?: string, pageSize = 50) => {
+        for (const schemaId of schemaIds) {
+          try {
+            const result = await settingsObjectsClient.getSettingsObjects({ schemaIds: schemaId, fields, pageSize });
+            return { schemaId, result };
+          } catch {
+            // Try next schema candidate.
+          }
+        }
+        throw new Error(`No readable schema from candidates: ${schemaIds.join(', ')}`);
+      };
 
       for (const configKey of configs) {
         try {
@@ -1163,10 +1648,11 @@ export default async function (payload: ProxyPayload) {
             // Includes processors, costAllocation, and all section arrays — matching exact tenant config
 
             // Check if already exists — search both top-level value and nested pipelines arrays
-            const existingPipeline = await settingsObjectsClient.getSettingsObjects({
-              schemaIds: 'builtin:openpipeline.bizevents.pipelines',
-              pageSize: 50,
-            });
+            const { schemaId: activePipelineSchema, result: existingPipeline } = await getSettingsBySchemas(
+              pipelineSchemaCandidates,
+              undefined,
+              50,
+            );
             const matchNames = ['bizobs-template-pipeline'];
             const matchDisplayNames = ['Business Observability Demonstrator', 'Business Outcome Engine', 'Business Observability Generator', 'BizObs Template Pipeline'];
             const matchingPipeline = (existingPipeline.items || []).find((i: any) => {
@@ -1186,7 +1672,7 @@ export default async function (payload: ProxyPayload) {
               try {
               const pipelineResponse = await settingsObjectsClient.postSettingsObjects({
                 body: [{
-                  schemaId: 'builtin:openpipeline.bizevents.pipelines',
+                  schemaId: activePipelineSchema,
                   scope: 'environment',
                   value: {
                     metadataList: [],
@@ -1212,6 +1698,16 @@ export default async function (payload: ProxyPayload) {
                           enabled: true,
                           dql: {
                             script: 'fieldsAdd  event.type = if(json.hasError == true, concat(event.type, ``, " - Exception"), else:{`event.type`})',
+                          },
+                        },
+                        {
+                          id: 'processor_Primary_Tags_Enrichment_' + Math.floor(Math.random() * 10000),
+                          type: 'dql',
+                          matcher: 'true',
+                          description: 'Primary Tags Enrichment',
+                          enabled: true,
+                          dql: {
+                            script: 'fieldsAdd primary_tags.company = coalesce(json.companyName, additionalfields.companyName), primary_tags.journey_type = coalesce(json.journeyType, additionalfields.journeyType), primary_tags.domain = coalesce(json.domain, additionalfields.domain), primary_tags.industry = coalesce(json.industryType, additionalfields.industryType)',
                           },
                         },
                       ],
@@ -1253,11 +1749,11 @@ export default async function (payload: ProxyPayload) {
               if (configs.includes('openpipeline-routing') && newPipelineObjectId) {
                 try {
                   // Fetch existing routing object (there's always at least a default one)
-                  const existingRouting = await settingsObjectsClient.getSettingsObjects({
-                    schemaIds: 'builtin:openpipeline.bizevents.routing',
-                    fields: 'objectId,value',
-                    pageSize: 10,
-                  });
+                  const { schemaId: activeRoutingSchema, result: existingRouting } = await getSettingsBySchemas(
+                    routingSchemaCandidates,
+                    'objectId,value',
+                    10,
+                  );
 
                   if (existingRouting.items && existingRouting.items.length > 0) {
                     // The routing schema has ONE settings object with a routingEntries[] array
@@ -1288,7 +1784,7 @@ export default async function (payload: ProxyPayload) {
 
                       await settingsObjectsClient.postSettingsObjects({
                         body: [{
-                          schemaId: 'builtin:openpipeline.bizevents.routing',
+                          schemaId: activeRoutingSchema,
                           scope: 'environment',
                           value: routingValue,
                         }],
@@ -1299,7 +1795,7 @@ export default async function (payload: ProxyPayload) {
                     // No existing routing object — create one from scratch
                     await settingsObjectsClient.postSettingsObjects({
                       body: [{
-                        schemaId: 'builtin:openpipeline.bizevents.routing',
+                        schemaId: activeRoutingSchema,
                         scope: 'environment',
                         value: {
                           routingEntries: [{
@@ -1338,11 +1834,11 @@ export default async function (payload: ProxyPayload) {
             if (results['openpipeline-routing']) continue;
 
             // Routing requested alone — find the Demonstrator pipeline objectId
-            const pipelineCheck = await settingsObjectsClient.getSettingsObjects({
-              schemaIds: 'builtin:openpipeline.bizevents.pipelines',
-              fields: 'objectId,value',
-              pageSize: 50,
-            });
+            const { result: pipelineCheck } = await getSettingsBySchemas(
+              pipelineSchemaCandidates,
+              'objectId,value',
+              50,
+            );
             const bizobsPipeline = (pipelineCheck.items || []).find(
               (i: any) => i.value?.customId === 'bizobs-template-pipeline' || i.value?.displayName === 'Business Observability Demonstrator' || i.value?.displayName === 'Business Outcome Engine' || i.value?.displayName === 'Business Observability Generator' || i.value?.displayName === 'BizObs Template Pipeline'
             );
@@ -1353,11 +1849,11 @@ export default async function (payload: ProxyPayload) {
               const pipelineObjectId = bizobsPipeline.objectId;
 
               // Fetch existing routing object
-              const existingRouting = await settingsObjectsClient.getSettingsObjects({
-                schemaIds: 'builtin:openpipeline.bizevents.routing',
-                fields: 'objectId,value',
-                pageSize: 10,
-              });
+              const { schemaId: activeRoutingSchema, result: existingRouting } = await getSettingsBySchemas(
+                routingSchemaCandidates,
+                'objectId,value',
+                10,
+              );
 
               if (existingRouting.items && existingRouting.items.length > 0) {
                 const routingItem = existingRouting.items[0];
@@ -1386,7 +1882,7 @@ export default async function (payload: ProxyPayload) {
 
                   await settingsObjectsClient.postSettingsObjects({
                     body: [{
-                      schemaId: 'builtin:openpipeline.bizevents.routing',
+                      schemaId: activeRoutingSchema,
                       scope: 'environment',
                       value: routingValue,
                     }],
@@ -1397,7 +1893,7 @@ export default async function (payload: ProxyPayload) {
                 // No existing routing object — create from scratch
                 await settingsObjectsClient.postSettingsObjects({
                   body: [{
-                    schemaId: 'builtin:openpipeline.bizevents.routing',
+                    schemaId: activeRoutingSchema,
                     scope: 'environment',
                     value: {
                       routingEntries: [{
@@ -2322,7 +2818,11 @@ export default async function (payload: ProxyPayload) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(60000),
+        // Agentic journeys spawn several Python/LangGraph child services (now parallelized,
+        // but still up to ~30s for the slowest cold start) then chain AI reasoning across
+        // every step before responding. 60s left too little headroom and caused spurious
+        // "transient issue" retries even when the journey went on to start successfully.
+        signal: AbortSignal.timeout(120000),
       });
 
       const responseText = await response.text();
@@ -2334,10 +2834,14 @@ export default async function (payload: ProxyPayload) {
       }
 
       if (!response.ok) {
+        const failure = data && typeof data === 'object'
+          ? data as { error?: string; message?: string; failedStep?: string } : undefined;
         return {
           success: false,
           status: response.status,
-          error: `API responded with ${response.status}: ${response.statusText}`,
+          error: failure?.error || failure?.message || (failure?.failedStep
+            ? `Journey execution failed at ${failure.failedStep}`
+            : `API responded with ${response.status}: ${response.statusText}`),
           data,
         };
       }
@@ -2826,29 +3330,163 @@ export default async function (payload: ProxyPayload) {
     const GITHUB_JOURNEY_REPO_CREDENTIAL_NAME = 'github-journey-repo';
     const GITHUB_ISSUES_CREDENTIAL_NAME = 'bizobsdemo-gitissues';
 
-    const resolveGitHubPatCredential = async (): Promise<{ credentialId: string; token: string; name?: string } | null> => {
-      // Prefer the explicit credential id supplied by user, then fall back to name-based lookup.
+    const listGitHubModels = async (token: string): Promise<{ ok: boolean; status: number; reason?: string; models: Array<{ id: string; name: string; owned_by: string }> }> => {
       try {
-        const detailsById = await credentialVaultClient.getCredentialsDetails({ id: GITHUB_CREDENTIAL_ID });
-        const tokenById = (detailsById as any)?.token;
-        if (tokenById) {
-          return { credentialId: GITHUB_CREDENTIAL_ID, token: tokenById, name: GITHUB_CREDENTIAL_NAME };
-        }
-      } catch {
-        // Ignore and continue with fallback lookup.
-      }
+        const resp = await fetch('https://models.inference.ai.azure.com/models', {
+          method: 'GET',
+          headers: {
+            'Authorization': `Bearer ${token}`,
+            'Accept': 'application/json',
+          },
+          signal: AbortSignal.timeout(8000),
+        });
 
+        if (resp.status === 401) return { ok: false, status: 401, reason: 'AUTH_FAILED', models: [] };
+        if (resp.status === 403) return { ok: false, status: 403, reason: 'FORBIDDEN_OR_NO_MODELS_ACCESS', models: [] };
+        if (resp.status === 429) return { ok: true, status: 429, reason: 'RATE_LIMITED', models: [] };
+        if (!resp.ok) return { ok: false, status: resp.status, reason: 'MODELS_ENDPOINT_REJECTED', models: [] };
+
+        const json = await resp.json().catch(() => []);
+        const arr = Array.isArray(json) ? json : [];
+        const models = arr
+          .map((m: any) => ({
+            id: String(m?.id || '').trim(),
+            name: String(m?.name || m?.id || '').trim(),
+            owned_by: String(m?.owned_by || m?.ownedBy || 'GitHub Models').trim(),
+          }))
+          .filter((m: any) => !!m.id);
+
+        return { ok: true, status: resp.status, models };
+      } catch (err: any) {
+        return { ok: false, status: 0, reason: err?.message || 'TOKEN_VALIDATION_FAILED', models: [] };
+      }
+    };
+
+    const validateGitHubModelsToken = async (token: string): Promise<{ valid: boolean; status: number; reason?: string }> => {
+      try {
+        const probeResp = await fetch('https://models.inference.ai.azure.com/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            model: 'gpt-4.1',
+            messages: [{ role: 'user', content: 'ping' }],
+            temperature: 0,
+            max_tokens: 1,
+          }),
+          signal: AbortSignal.timeout(12000),
+        });
+
+        if (probeResp.ok) {
+          return { valid: true, status: probeResp.status, reason: 'OK' };
+        }
+
+        if (probeResp.status === 429) {
+          // Token is valid; request is throttled.
+          return { valid: true, status: 429, reason: 'RATE_LIMITED' };
+        }
+
+        const errText = await probeResp.text().catch(() => '');
+        const errSnippet = errText ? errText.slice(0, 220) : '';
+        const lowerErr = String(errText || '').toLowerCase();
+
+        // GitHub Models was retired in July 2026; endpoint now often returns
+        // generic unauthorized/server-error payloads even for correctly scoped PATs.
+        if (lowerErr.includes('"code":"unauthorized"') && lowerErr.includes('"message":"server error"')) {
+          return {
+            valid: false,
+            status: probeResp.status || 401,
+            reason: 'GITHUB_MODELS_RETIRED',
+          };
+        }
+
+        if (probeResp.status === 401) {
+          return {
+            valid: false,
+            status: 401,
+            reason: errSnippet ? `AUTH_FAILED: ${errSnippet}` : 'AUTH_FAILED',
+          };
+        }
+        if (probeResp.status === 403) {
+          return {
+            valid: false,
+            status: 403,
+            reason: errSnippet ? `FORBIDDEN_OR_NO_MODELS_ACCESS: ${errSnippet}` : 'FORBIDDEN_OR_NO_MODELS_ACCESS',
+          };
+        }
+
+        return {
+          valid: false,
+          status: probeResp.status,
+          reason: errSnippet ? `MODEL_PROBE_FAILED: ${errSnippet}` : 'MODEL_PROBE_FAILED',
+        };
+      } catch (err: any) {
+        return { valid: false, status: 0, reason: err?.message || 'TOKEN_VALIDATION_FAILED' };
+      }
+    };
+
+    const pickBestAccessibleModel = (models: string[], preferred?: string): string => {
+      const normalized = models.map((m) => String(m || '').trim()).filter(Boolean);
+      if (normalized.length === 0) {
+        return preferred || 'gpt-4.1';
+      }
+      const preferredOrder = [
+        preferred || '',
+        'gpt-4.1',
+        'gpt-4.1-mini',
+        'gpt-4o',
+        'gpt-4o-mini',
+      ].filter(Boolean);
+      for (const candidate of preferredOrder) {
+        if (normalized.includes(candidate)) return candidate;
+      }
+      return normalized[0] as string;
+    };
+
+    const isLikelyChatCapableModelId = (modelId: string): boolean => {
+      const id = String(modelId || '').toLowerCase();
+      if (!id) return false;
+      // Explicitly exclude embedding-only models.
+      if (id.includes('embed') || id.includes('embedding')) return false;
+      return true;
+    };
+
+    const resolveGitHubPatCredential = async (): Promise<{ credentialId: string; token: string; name?: string } | null> => {
       const creds = await credentialVaultClient.listCredentials({ type: 'TOKEN' });
-      const existing = (creds.credentials || []).find(
+      const namedCredentials = (creds.credentials || []).filter(
         (c: any) => c.name === GITHUB_CREDENTIAL_NAME
       );
-      if (!existing) return null;
 
-      const details = await credentialVaultClient.getCredentialsDetails({ id: existing.id });
-      const token = (details as any).token;
-      if (!token) return null;
+      // Prefer named credentials first. De-prioritize the hardcoded legacy ID when duplicates exist,
+      // because it may reference an older stale token from earlier app versions.
+      const preferredNamedIds = namedCredentials
+        .map((c: any) => String(c.id || ''))
+        .filter(Boolean)
+        .sort((a, b) => {
+          if (a === GITHUB_CREDENTIAL_ID) return 1;
+          if (b === GITHUB_CREDENTIAL_ID) return -1;
+          return 0;
+        });
 
-      return { credentialId: existing.id, token, name: existing.name };
+      const candidateIds = Array.from(new Set([
+        ...preferredNamedIds,
+        GITHUB_CREDENTIAL_ID,
+      ]));
+
+      for (const credentialId of candidateIds) {
+        try {
+          const details = await credentialVaultClient.getCredentialsDetails({ id: credentialId });
+          const token = String((details as any)?.token || '').trim();
+          if (!token) continue;
+          return { credentialId, token, name: GITHUB_CREDENTIAL_NAME };
+        } catch {
+          // Try next candidate
+        }
+      }
+
+      return null;
     };
 
     if (action === 'github-journey-commit') {
@@ -3145,12 +3783,67 @@ export default async function (payload: ProxyPayload) {
     }
 
     if (action === 'github-copilot-check-credential') {
+      return {
+        success: false,
+        error: 'Direct GitHub Copilot generation is temporarily disabled. Use the Use Your Own AI flow (copy/paste prompts) instead.',
+        code: 'COPILOT_DISABLED',
+      };
+    }
+
+    if (action === 'github-copilot-save-credential') {
+      return {
+        success: false,
+        error: 'Direct GitHub Copilot generation is temporarily disabled. Credential updates are not required for Use Your Own AI mode.',
+        code: 'COPILOT_DISABLED',
+      };
+    }
+
+    if (action === 'github-copilot-list-models') {
+      return {
+        success: true,
+        data: {
+          models: [],
+          configured: false,
+          valid: false,
+          validationReason: 'COPILOT_DISABLED',
+        },
+      };
+    }
+
+    if (action === 'dynatrace-assist-generate') {
+      return {
+        success: false,
+        error: 'Direct GitHub Copilot generation is temporarily disabled. Use the Use Your Own AI flow (copy/paste prompts) instead.',
+        code: 'COPILOT_DISABLED',
+      };
+    }
+
+    if (action === 'github-copilot-generate') {
+      return {
+        success: false,
+        error: 'Direct GitHub Copilot generation is temporarily disabled. Use the Use Your Own AI flow (copy/paste prompts) instead.',
+        code: 'COPILOT_DISABLED',
+      };
+    }
+
+    if (action === 'github-copilot-check-credential') {
       try {
         const resolved = await resolveGitHubPatCredential();
         if (resolved) {
-          return { success: true, data: { configured: true, credentialId: resolved.credentialId, name: resolved.name || GITHUB_CREDENTIAL_NAME } };
+          const validation = await validateGitHubModelsToken(resolved.token);
+          return {
+            success: true,
+            data: {
+              configured: true,
+              valid: validation.valid,
+              validationStatus: validation.status,
+              validationReason: validation.reason || '',
+              credentialId: resolved.credentialId,
+              name: resolved.name || GITHUB_CREDENTIAL_NAME,
+            },
+          };
         }
-        return { success: true, data: { configured: false } };
+        return { success: true, data: { configured: false, valid: false } };
       } catch (err: any) {
         console.error('[proxy-api] github-copilot-check-credential error:', err.message);
         return { success: false, error: err.message || 'Failed to check credential vault' };
@@ -3163,25 +3856,41 @@ export default async function (payload: ProxyPayload) {
         if (!token || !token.startsWith('ghp_') && !token.startsWith('github_pat_')) {
           return { success: false, error: 'Invalid token format. GitHub PATs start with ghp_ or github_pat_' };
         }
-        // Check if credential already exists — update it if so
+
+        // Check if credential already exists — update all duplicates to avoid stale-ID mismatch.
         const creds = await credentialVaultClient.listCredentials({ type: 'TOKEN' });
-        const existing = (creds.credentials || []).find(
+        const existingByName = (creds.credentials || []).filter(
           (c: any) => c.name === GITHUB_CREDENTIAL_NAME
         );
-        if (existing) {
-          await credentialVaultClient.updateCredentials({
-            id: existing.id,
-            body: {
-              name: GITHUB_CREDENTIAL_NAME,
-              scopes: ['APP_ENGINE'],
-              type: 'TOKEN',
-              token: token,
-              ownerAccessOnly: false,
-              description: 'GitHub Personal Access Token for AI-powered prompt generation in Business Observability Demonstrator',
-            } as any,
-          });
-          return { success: true, data: { credentialId: existing.id, updated: true } };
+        if (existingByName.length > 0) {
+          for (const existing of existingByName) {
+            await credentialVaultClient.updateCredentials({
+              id: existing.id,
+              body: {
+                name: GITHUB_CREDENTIAL_NAME,
+                scopes: ['APP_ENGINE'],
+                type: 'TOKEN',
+                token: token,
+                ownerAccessOnly: false,
+                description: 'GitHub Personal Access Token for AI-powered prompt generation in Business Observability Demonstrator',
+              } as any,
+            });
+          }
+
+          const validation = await validateGitHubModelsToken(token);
+          return {
+            success: true,
+            data: {
+              credentialId: existingByName[0].id,
+              updated: true,
+              updatedCount: existingByName.length,
+              valid: validation.valid,
+              validationStatus: validation.status,
+              validationReason: validation.reason || '',
+            },
+          };
         }
+
         // Create new
         const result = await credentialVaultClient.createCredentials({
           body: {
@@ -3193,7 +3902,17 @@ export default async function (payload: ProxyPayload) {
             description: 'GitHub Personal Access Token for AI-powered prompt generation in Business Observability Demonstrator',
           } as any,
         });
-        return { success: true, data: { credentialId: result.id, created: true } };
+        const validation = await validateGitHubModelsToken(token);
+        return {
+          success: true,
+          data: {
+            credentialId: result.id,
+            created: true,
+            valid: validation.valid,
+            validationStatus: validation.status,
+            validationReason: validation.reason || '',
+          },
+        };
       } catch (err: any) {
         console.error('[proxy-api] github-copilot-save-credential error:', err.message);
         return { success: false, error: err.message || 'Failed to save credential' };
@@ -3207,12 +3926,34 @@ export default async function (payload: ProxyPayload) {
           return { success: true, data: { models: [], configured: false } };
         }
 
-        // Generic generation is pinned to GPT-4.1.
+        const validation = await validateGitHubModelsToken(resolved.token);
+        if (!validation.valid) {
+          return {
+            success: true,
+            data: {
+              models: [],
+              configured: false,
+              valid: false,
+              validationStatus: validation.status,
+              validationReason: validation.reason || '',
+              credentialId: resolved.credentialId,
+            },
+          };
+        }
+
         const copilotModels = [
           { id: 'gpt-4.1', name: 'GPT-4.1', owned_by: 'OpenAI' },
         ];
 
-        return { success: true, data: { models: copilotModels, configured: true } };
+        return {
+          success: true,
+          data: {
+            models: copilotModels,
+            configured: true,
+            valid: true,
+            credentialId: resolved.credentialId,
+          },
+        };
       } catch (err: any) {
         console.error('[proxy-api] github-copilot-list-models error:', err.message);
         return { success: true, data: { models: [], configured: true, error: err.message } };
@@ -3233,6 +3974,33 @@ export default async function (payload: ProxyPayload) {
         const ghToken = resolved.token;
         if (!ghToken) {
           return { success: false, error: 'Could not retrieve token from credential vault.', code: 'TOKEN_EMPTY' };
+        }
+
+        const tokenValidation = await validateGitHubModelsToken(ghToken);
+        if (!tokenValidation.valid) {
+          const reason = String(tokenValidation.reason || 'TOKEN_VALIDATION_FAILED');
+          const status = tokenValidation.status;
+          if (reason === 'GITHUB_MODELS_RETIRED') {
+            return {
+              success: false,
+              error: 'GitHub Models endpoint has been retired. PAT-based Generate with AI via GitHub Models is no longer available.',
+              code: 'SERVICE_RETIRED',
+              credentialId: resolved.credentialId,
+              validationStatus: status,
+              validationReason: reason,
+            };
+          }
+          const authLike = status === 401 || status === 403;
+          return {
+            success: false,
+            error: authLike
+              ? `GitHub PAT validation failed (${reason}). Update token permissions in Settings -> GitHub Copilot and retry.`
+              : `GitHub PAT validation could not be confirmed (${reason}). Please retry.`,
+            code: authLike ? 'AUTH_FAILED' : 'DYNATRACE_ASSIST_FAILED',
+            credentialId: resolved.credentialId,
+            validationStatus: status,
+            validationReason: reason,
+          };
         }
 
         const promptText = typeof prompt === 'string' ? prompt : JSON.stringify(prompt);
@@ -3386,6 +4154,33 @@ export default async function (payload: ProxyPayload) {
         const ghToken = resolved.token;
         if (!ghToken) {
           return { success: false, error: 'Could not retrieve token from credential vault.', code: 'TOKEN_EMPTY' };
+        }
+
+        const tokenValidation = await validateGitHubModelsToken(ghToken);
+        if (!tokenValidation.valid) {
+          const reason = String(tokenValidation.reason || 'TOKEN_VALIDATION_FAILED');
+          const status = tokenValidation.status;
+          if (reason === 'GITHUB_MODELS_RETIRED') {
+            return {
+              success: false,
+              error: 'GitHub Models endpoint has been retired. PAT-based Generate with AI via GitHub Models is no longer available.',
+              code: 'SERVICE_RETIRED',
+              credentialId: resolved.credentialId,
+              validationStatus: status,
+              validationReason: reason,
+            };
+          }
+          const authLike = status === 401 || status === 403;
+          return {
+            success: false,
+            error: authLike
+              ? `GitHub PAT validation failed (${reason}). Update token permissions in Settings -> GitHub Copilot and retry.`
+              : `GitHub PAT validation could not be confirmed (${reason}). Please retry.`,
+            code: authLike ? 'AUTH_FAILED' : 'GITHUB_PROXY_FAILED',
+            credentialId: resolved.credentialId,
+            validationStatus: status,
+            validationReason: reason,
+          };
         }
 
         const requestedModelRaw = String(model || '').trim();
@@ -3543,7 +4338,20 @@ export default async function (payload: ProxyPayload) {
               if (!resp.ok) {
                 const errText = await resp.text();
                 if (resp.status === 401) {
-                  return { success: false, error: 'GitHub token is invalid or expired. Update it in Settings → GitHub Copilot.', code: 'AUTH_FAILED' };
+                  return {
+                    success: false,
+                    error: `GitHub PAT in this AppEngine credential vault is invalid or expired (credentialId: ${resolved.credentialId}). Update it in Settings -> GitHub Copilot and retry.`,
+                    code: 'AUTH_FAILED',
+                    credentialId: resolved.credentialId,
+                  };
+                }
+                if (resp.status === 403) {
+                  return {
+                    success: false,
+                    error: 'GitHub PAT is valid but lacks GitHub Models access (403). Update token permissions in Settings -> GitHub Copilot and retry.',
+                    code: 'AUTH_FORBIDDEN',
+                    credentialId: resolved.credentialId,
+                  };
                 }
                 if (resp.status === 429) {
                   const hasAnotherProfile = p < directRetryProfiles.length - 1;

@@ -10,11 +10,13 @@ const BIZOBS_SERVER_URL = process.env.BIZOBS_SERVER_URL || 'http://YOUR_SERVER_I
 
 export interface ServiceStatus {
   service: string;
-  pid: number;
+  pid: number | null;
+  logicalService?: boolean;
+  executionBackend?: 'manual-pool' | 'agentic-pool';
   status: 'running' | 'stopped';
   startTime: number;
   uptime: number;
-  port: number;
+  port: number | null;
   stepName: string;
   companyContext: {
     companyName: string;

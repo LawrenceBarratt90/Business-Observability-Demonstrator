@@ -3,10 +3,11 @@ import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { runtimeStatePath } from '../lib/runtime-state.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PORT_ALLOCATIONS_FILE = path.join(__dirname, '..', '.port-allocations.json');
+const PORT_ALLOCATIONS_FILE = runtimeStatePath(path.resolve(__dirname, '..'), '.port-allocations.json');
 
 /**
  * Robust Port Manager to prevent EADDRINUSE conflicts

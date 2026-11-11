@@ -95,6 +95,95 @@ function adjustForBusinessHours(baseDate, delayMinutes) {
   return delayMinutes;
 }
 
+function unique(values) {
+  return [...new Set((values || []).filter(Boolean))];
+}
+
+function buildObjectiveContract({ customer, website, region, journeyType, details, steps }) {
+  const industry = String(region || 'generic').toLowerCase();
+  const journeyName = String(journeyType || details || 'Customer Journey');
+  const horizontal = /checkout|payment|cart|order/i.test(journeyName)
+    ? 'checkout'
+    : /onboard|signup|registration|application/i.test(journeyName)
+      ? 'onboarding'
+      : /approval|review|release/i.test(journeyName)
+        ? 'approval'
+        : /fulfil|fulfill|delivery|shipment/i.test(journeyName)
+          ? 'fulfillment'
+          : 'generic';
+  const criticalSteps = (steps || []).slice(0, 4).map((step) => step.stepName).filter(Boolean);
+  const failureModes = unique([
+    'dependency_timeout',
+    horizontal === 'checkout' ? 'payment_failure' : null,
+    horizontal === 'approval' ? 'approval_delay' : null,
+    horizontal === 'fulfillment' ? 'stale_status_data' : null,
+    horizontal === 'onboarding' ? 'auth_expiry' : null,
+  ]);
+  const allowedScenarios = unique([
+    'dependency_timeout_storm',
+    'latency_brownout',
+    horizontal === 'checkout' ? 'increase_error_rate' : null,
+  ]);
+  const requiredSignals = unique([
+    'apm.service.error_rate',
+    'apm.service.response_time.p95',
+    'bizevent.volume',
+    'chaos.lifecycle.events',
+    horizontal === 'checkout' ? 'bizevent.revenue' : null,
+    horizontal === 'approval' ? 'logs.audit' : null,
+  ]);
+
+  return {
+    contractVersion: 1,
+    customer: {
+      name: customer || 'Demo Company',
+      domain: website || 'demo.com',
+      vertical: industry,
+      horizontal,
+    },
+    journey: {
+      name: journeyName,
+      type: horizontal,
+      businessGoal: `Protect ${journeyName} outcomes during controlled chaos for ${customer || 'Demo Company'}.`,
+      criticality: horizontal === 'approval' ? 'high' : 'medium',
+    },
+    businessObjectives: [
+      {
+        objectiveId: `${journeyName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-success-rate`,
+        kpi: horizontal === 'checkout' ? 'conversion_rate' : 'journey_success_rate',
+        targetDirection: 'up',
+        priority: 1,
+      },
+      {
+        objectiveId: `${journeyName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-latency`,
+        kpi: 'p95_latency_ms',
+        targetDirection: 'down',
+        priority: 2,
+      },
+    ],
+    criticalSteps,
+    failureModes,
+    riskPolicy: {
+      tier: horizontal === 'approval' ? 'tier2' : 'tier1',
+      requiresApproval: horizontal === 'approval',
+      maxBlastRadius: 'single_service',
+      maxTrafficPercent: horizontal === 'approval' ? 10 : 15,
+    },
+    observabilityRequirements: {
+      requiredSignals,
+      mustCorrelateBusinessToTechnical: true,
+    },
+    chaosObjectiveInputs: {
+      allowedScenarios,
+      preferredMode: 'objective-driven',
+      verificationWindowsSec: {
+        postInject: 20,
+        postRollback: 15,
+      },
+    },
+  };
+}
+
 // Adjust timing for customer behavior (evenings/weekends)
 function adjustForCustomerBehavior(baseDate, delayMinutes) {
   const currentHour = baseDate.getHours();
@@ -282,6 +371,8 @@ async function generateTemplateJourney({ customer, region, journeyType, details,
     companyName: customer || 'Demo Company',
     domain: website || 'demo.com',
     industryType: region || 'general',
+    journeyType: journeyType || 'Customer Journey',
+    journeyDetail: details || journeyType || 'Customer Journey',
     journeyId: uuidv4(),
     journeyStartTime: startTime.toISOString(),
     businessHours: {
@@ -290,6 +381,7 @@ async function generateTemplateJourney({ customer, region, journeyType, details,
       workingHours: '09:00-17:00'
     },
     steps,
+    objectiveContract: buildObjectiveContract({ customer, website, region, journeyType, details, steps }),
     sources: [],
     provider: 'enhanced-template-with-timestamps'
   };

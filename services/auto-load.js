@@ -10,7 +10,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { getChildServiceMeta } from './service-manager.js';
+import { getChildServiceMeta, getChildServices } from './service-manager.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -323,6 +323,7 @@ export function getAutoLoadStatus() {
 // ──────────────────────────────────────────────
 
 let watcherInterval = null;
+let crashWatchdogInterval = null;
 let previousCompanies = new Set();
 
 // Companies currently pending a delayed auto-load start (prevents double-scheduling)
@@ -332,9 +333,53 @@ const pendingAutoLoadStart = new Set();
  * Start the service watcher that auto-manages load generation
  */
 export function startAutoLoadWatcher() {
+  if (process.env.BIZOBS_ENABLE_LEGACY_AUTO_LOAD !== 'true') return;
   if (watcherInterval) return;
 
   console.log('👁️  [Auto-Load] Service watcher started — will auto-generate 30-60 journeys/min per company');
+
+  // Crash-recovery watchdog: detects dead processes and fires an immediate restart simulation.
+  crashWatchdogInterval = setInterval(() => {
+    try {
+      const meta = getChildServiceMeta();
+      const live = getChildServices();
+      const deadCompanies = new Set();
+      for (const [serviceName, svcMeta] of Object.entries(meta)) {
+        const proc = live[serviceName];
+        const isAlive = proc && !proc.killed && proc.exitCode === null;
+        if (!isAlive && svcMeta.companyName) deadCompanies.add(svcMeta.companyName);
+      }
+      for (const company of deadCompanies) {
+        const firstService = Object.values(meta).find(m => m.companyName === company);
+        if (!firstService) continue;
+        const payload = JSON.stringify({
+          journey: {
+            companyName: company,
+            domain: firstService.domain || '',
+            industryType: firstService.industryType || '',
+            journeyType: firstService.journeyType || '',
+            steps: [],
+          },
+          chained: false,
+        });
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port: APP_PORT,
+          path: '/api/journey-simulation/simulate-journey',
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'x-crash-recovery': 'true' },
+          timeout: 30000,
+        });
+        req.on('error', () => {});
+        req.on('timeout', () => req.destroy());
+        req.write(payload);
+        req.end();
+        console.log(`🔁 [Crash-Recovery] Firing restart for ${company} (dead service detected)`);
+      }
+    } catch (e) {
+      // Transient errors are non-fatal.
+    }
+  }, 30000);
 
   watcherInterval = setInterval(() => {
     try {
@@ -424,8 +469,12 @@ export function stopAutoLoadWatcher() {
     clearInterval(watcherInterval);
     watcherInterval = null;
   }
+  if (crashWatchdogInterval) {
+    clearInterval(crashWatchdogInterval);
+    crashWatchdogInterval = null;
+  }
   stopAllAutoLoads();
-  console.log('👁️  [Auto-Load] Service watcher stopped');
+  console.log('\ud83d\udc41\ufe0f  [Auto-Load] Service watcher stopped');
 }
 
 export default {

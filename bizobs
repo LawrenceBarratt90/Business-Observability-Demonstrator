@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SECRETS="$ROOT/.canary-secrets"
+LOCAL_ENV="$SECRETS/local-production.env"
+TOKEN_FILE="$SECRETS/manual-worker-token"
+MODEL_DIR=${BIZOBS_CANARY_MODEL_DIR:-${HOME}/.ollama/models}
+SERVICES=(controller scheduler manual-worker agentic-worker event-publisher collector)
+ALL_SERVICES=(controller scheduler manual-worker agentic-worker event-publisher collector model postgres)
+STATE_DIR=${BIZOBS_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/bizobs}
+MIN_FREE_GB=${BIZOBS_MIN_FREE_GB:-15}
+
+usage() {
+  cat <<'EOF'
+Business Observability Demonstrator
+
+Usage: ./bizobs COMMAND [ARGS]
+
+  doctor                    Check host prerequisites without changing the deployment
+  install                   First install or migrate an existing host to containers
+  deploy                    Migrate a running legacy host, or update an existing container install
+  upgrade                   Fast-forward a clean checkout from Internal GitHub, then deploy
+  update                    Rebuild/recreate the container application (does not pull Git)
+  status                    Show journey, logical-service and container health
+  backup                    Save a compressed PostgreSQL backup (also runs before every update)
+  logs [SERVICE]            Follow controller/scheduler logs (or a named service)
+  restart [SERVICE]         Recreate controller (or a named application component)
+  ui                        Build and deploy the AppEngine UI from the checked-out version
+  tags [--configure|--check|--sync]  Store credential, configure/verify rules, or sync node tags
+  rollback                  Restore the preserved legacy host backend
+  help                      Show this help
+
+Production Compose commands always include docker-compose.local.yml. Do not run the
+canary-only Compose file directly aga the productionoje
+EOF
+}
+
+fail() { printf 'bizobs: %s\n' "$1" >&2; exit 1; }
+
+doctor() {
+  for prerequisite in node npm curl git docker systemctl sudo; do
+    command -v "$prerequisite" >/dev/null 2>&1 || fail "Missing $prerequisite. See the README prerequisites."
+  done
+  node -e 'const [major,minor]=process.versions.node.split(".").map(Number);process.exit(major>22||major===22&&minor>=13?0:1)' ||
+    fail 'Node.js 22.13 or newer is required.'
+  docker info >/dev/null 2>&1 || fail 'Docker is not available to this user. Start Docker and configure user access.'
+  local compose_version
+  compose_version=$(docker compose version --short) || fail 'Docker Compose v2 is required.'
+  node -e 'const version=process.argv[1].replace(/^v/, "").split(".").map(Number);process.exit(version[0]>2||version[0]===2&&(version[1]>24||version[1]===24&&version[2]>=4)?0:1)' "$compose_version" ||
+    fail 'Docker Compose 2.24.4 or newer is required for the production overlay.'
+  [[ -f "$MODEL_DIR/manifests/registry.ollama.ai/library/llama3.2/1b" ]] ||
+    fail "llama3.2:1b is missing from $MODEL_DIR. Run ollama pull llama3.2:1b or set BIZOBS_CANARY_MODEL_DIR."
+  printf '%s\n' 'Host prerequisites passed. Dynatrace credentials and connectivity are checked during install.'
+}
+
+check_disk() {
+  local path free
+  for path in "$ROOT" "$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)"; do
+    free=$(df --output=avail -BG "$path" 2>/dev/null | tail -1 | tr -dc '0-9')
+    [[ "${free:-0}" -ge "$MIN_FREE_GB" ]] ||
+      fail "Only ${free:-0}G free for $path; ${MIN_FREE_GB}G are needed for image builds. Free space first (UPGRADE.md, Housekeeping) or set BIZOBS_MIN_FREE_GB."
+  done
+}
+
+# Migrate a running legacy host. Safe to run again after any interruption:
+# staged configuration is reused, the canary stack is rebuilt every time, and a
+# cutover that rolled itself back is retried once. Output is kept outside logs/
+# because log cleanup can empty that directory during a long run.
+migrate() {
+  systemctl is-active --quiet bizobs-server.service ||
+    fail 'Migration requires the legacy bizobs-server.service to be running for a guarded handoff and rollback.'
+  check_disk
+  mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
+  local log attempt_log attempt
+  log="$STATE_DIR/migration-$(date +%Y%m%d-%H%M%S).log"
+  attempt_log=$(mktemp)
+  [[ ! -f "$LOCAL_ENV" ]] || printf '%s\n' 'Staged configuration found; resuming an interrupted migration.'
+  bash "$ROOT/scripts/configure-smartscape-token.sh" --if-missing
+  node "$ROOT/scripts/local-container-migration.js" ensure-secrets
+  for attempt in 1 2; do
+    printf 'Migration attempt %s of 2. Log: %s\n' "$attempt" "$log"
+    : > "$attempt_log"
+    if ! bash "$ROOT/scripts/canary-compose.sh" up -d --build --wait --wait-timeout 240 2>&1 | tee -a "$log"; then
+      rm -f "$attempt_log"; fail "Could not start the isolated canary stack. The host service is untouched. Log: $log"
+    fi
+    if bash "$ROOT/scripts/local-container-cutover.sh" activate 2>&1 | tee -a "$log" "$attempt_log"; then
+      rm -f "$attempt_log"; status; return 0
+    fi
+    if ! grep -q 'Activation failed' "$attempt_log"; then
+      rm -f "$attempt_log"; fail "Checks failed before the handoff; the host service is untouched. Log: $log"
+    fi
+    printf '%s\n' 'Cutover rolled back to the host service.'
+  done
+  rm -f "$attempt_log"
+  fail "Migration did not complete after two attempts; the host is running the legacy service. Log: $log"
+}
+
+backup_state() {
+  mkdir -p "$STATE_DIR/backups" && chmod 700 "$STATE_DIR" "$STATE_DIR/backups"
+  local file="$STATE_DIR/backups/bizobs-$(date +%Y%m%d-%H%M%S).sql.gz"
+  if "${COMPOSE[@]}" exec -T postgres pg_dump -U bizobs bizobs_production | gzip > "$file" && [[ -s "$file" ]]; then
+    chmod 600 "$file"
+    printf 'Database backup: %s\n' "$file"
+    ls -1t "$STATE_DIR/backups"/bizobs-*.sql.gz | tail -n +8 | xargs -r rm -f
+  else
+    rm -f "$file"; fail 'Database backup failed; nothing was changed.'
+  fi
+}
+
+load_compose() {
+  [[ -f "$LOCAL_ENV" && -f "$TOKEN_FILE" && -f "$SECRETS/dynatrace-ingest-token" && -f "$SECRETS/postgres-password" ]] ||
+    fail 'Production runtime secrets are missing. Run ./bizobs install first.'
+  [[ -d "$MODEL_DIR" ]] || fail "Model directory not found: $MODEL_DIR"
+  export BIZOBS_CANARY_SECRET_GID
+  BIZOBS_CANARY_SECRET_GID=$(stat -c %g "$TOKEN_FILE")
+  export BIZOBS_CANARY_MODEL_DIR="$MODEL_DIR"
+  COMPOSE=(docker compose -f "$ROOT/docker-compose.canary.yml" -f "$ROOT/docker-compose.local.yml")
+  "${COMPOSE[@]}" config --quiet
+}
+
+is_durable() {
+  node --input-type=module -e 'try{const response=await fetch("http://127.0.0.1:8080/api/loadrunner-service/status",{signal:AbortSignal.timeout(3000)});const value=await response.json();process.exit(value.durable===true?0:1)}catch{process.exit(1)}'
+}
+
+update() {
+  load_compose
+  is_durable || fail 'The durable container controller is not serving port 8080. Use ./bizobs install/deploy to migrate safely.'
+  check_disk
+  backup_state
+  "${COMPOSE[@]}" build "${SERVICES[@]}"
+  "${COMPOSE[@]}" up -d --no-build --wait --wait-timeout 240 "${SERVICES[@]}"
+  status
+}
+
+status() {
+  load_compose
+  "${COMPOSE[@]}" ps
+  node --input-type=module -e 'for(const [name,path] of [["journeys","/api/loadrunner-service/status"],["services","/api/admin/services/status"]]){const response=await fetch("http://127.0.0.1:8080"+path,{signal:AbortSignal.timeout(10000)});if(!response.ok)throw new Error(name+" status unavailable: "+response.status);const data=await response.json();console.log(JSON.stringify(name==="journeys"?{section:name,durable:data.durable,active:data.activeTests,tests:data.tests.map(({companyName,journeyType,executionEngine,success,errors,uncertain,inFlight,queued})=>({companyName,journeyType,executionEngine,success,errors,uncertain,inFlight,queued}))}:{section:name,logical:data.logicalServices,total:data.totalServices,running:data.runningServices,pools:data.pools}));}'
+}
+
+case "${1:-help}" in
+  help|-h|--help) usage ;;
+  doctor) doctor ;;
+  install)
+    shift
+    [[ $# -eq 0 ]] || fail 'install does not accept command-line credentials or options; run ./bizobs install and answer prompts locally.'
+    if is_durable; then update; exit; fi
+    doctor
+    if [[ -f "$LOCAL_ENV" ]] && ! systemctl is-active --quiet bizobs-server.service; then
+      fail 'Production configuration exists but no controller is running. Use ./bizobs status and ./bizobs restart controller to recover; install will not overwrite it.'
+    fi
+    if ! curl --silent --fail --max-time 3 http://127.0.0.1:8080/api/health >/dev/null; then
+      BIZOBS_CONTAINER_BOOTSTRAP=true bash "$ROOT/deploy.sh"
+    fi
+    migrate
+    ;;
+  deploy)
+    if is_durable; then update; exit; fi
+    curl --silent --fail --max-time 3 http://127.0.0.1:8080/api/health >/dev/null ||
+      fail 'No legacy or container controller is running. Use ./bizobs install for first setup.'
+    doctor
+    migrate
+    ;;
+  backup) load_compose; backup_state ;;
+  update) update ;;
+  upgrade)
+    git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail 'Git checkout required for upgrade.'
+    [[ -z "$(git -C "$ROOT" status --porcelain)" ]] || fail 'Checkout has local changes. Commit or back them up before upgrading; no files were changed.'
+    if [[ -n "${BIZOBS_GIT_REMOTE:-}" ]]; then
+      REMOTE=$BIZOBS_GIT_REMOTE
+    elif git -C "$ROOT" remote get-url internal >/dev/null 2>&1; then
+      REMOTE=internal
+    else
+      REMOTE=origin
+    fi
+    BRANCH=${BIZOBS_GIT_BRANCH:-main}
+    git -C "$ROOT" pull --ff-only "$REMOTE" "$BRANCH"
+    update
+    ;;
+  status) status ;;
+  tags)
+    shift
+    if [[ "${1:-}" == "--configure" ]]; then
+      [[ $# -eq 1 ]] || fail 'Usage: ./bizobs tags --configure'
+      exec bash "$ROOT/scripts/configure-smartscape-token.sh"
+    fi
+    exec node "$ROOT/scripts/configure-primary-tags.js" "$@"
+    ;;
+  logs)
+    load_compose
+    SERVICE=${2:-}
+    if [[ -n "$SERVICE" ]]; then
+      [[ " ${ALL_SERVICES[*]} " == *" $SERVICE "* ]] || fail "Unknown service '$SERVICE'."
+      exec "${COMPOSE[@]}" logs --tail 100 --follow "$SERVICE"
+    fi
+    exec "${COMPOSE[@]}" logs --tail 100 --follow controller scheduler
+    ;;
+  restart)
+    load_compose
+    SERVICE=${2:-controller}
+    [[ " ${SERVICES[*]} " == *" $SERVICE "* ]] || fail "Restart is limited to controller, scheduler and workers; got '$SERVICE'."
+    "${COMPOSE[@]}" up -d --no-deps --force-recreate --wait --wait-timeout 180 "$SERVICE"
+    ;;
+  ui)
+    cd "$ROOT"
+    npm run app:build
+    npm run app:deploy
+    ;;
+  rollback) exec bash "$ROOT/scripts/local-container-cutover.sh" rollback ;;
+  *) usage >&2; fail "Unknown command '$1'." ;;
+esac

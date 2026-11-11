@@ -1,10 +1,10 @@
 {
   "$schema": "./.dt-app/app.config.schema.json",
-  "environmentUrl": "https://bko67471.sprint.apps.dynatracelabs.com/",
+  "environmentUrl": "https://YOUR_TENANT.sprint.apps.dynatracelabs.com/",
   "app": {
     "id": "my.bizobs.generator.master",
     "name": "Business Observability Demonstrator",
-    "version": "1.0.6",
+    "version": "1.0.81",
     "description": "AI-powered Business Observability — generate and observe journeys",
     "scopes": [
       {

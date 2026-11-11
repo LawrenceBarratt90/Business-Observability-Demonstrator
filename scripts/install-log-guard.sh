@@ -31,22 +31,8 @@ ${APP_DIR}/logs/*.log {
 }
 EOF
 
-cat > /etc/logrotate.d/bizobs-dynatrace <<'EOF'
-/var/log/dynatrace/*.log
-/var/log/dynatrace/oneagent/*.log
-/var/log/dynatrace/oneagent/*/*.log
-/var/log/dynatrace/oneagent/*/*/*.log
-{
-    daily
-    rotate 7
-    size 20M
-    missingok
-    notifempty
-    compress
-    delaycompress
-    copytruncate
-}
-EOF
+install -m 0644 "$SCRIPT_DIR/logrotate-bizobs-dynatrace.conf" /etc/logrotate.d/bizobs-dynatrace
+install -m 0644 "$SCRIPT_DIR/tmpfiles-bizobs-dynatrace.conf" /etc/tmpfiles.d/bizobs-dynatrace-nodejs.conf
 
 if [[ -f /etc/logrotate.d/rsyslog ]]; then
   sed -i 's/^\s*rotate\s\+[0-9]\+/        rotate 7/' /etc/logrotate.d/rsyslog || true
@@ -80,6 +66,7 @@ EOF
 
 systemctl daemon-reload
 systemctl restart systemd-journald || true
+systemd-tmpfiles --clean --prefix=/var/log/dynatrace/oneagent/nodejs
 systemctl enable --now bizobs-log-guard.timer
 systemctl start bizobs-log-guard.service
 

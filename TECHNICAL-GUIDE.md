@@ -1,8 +1,8 @@
-# Technical Guide — Business Observability Demonstrator (v2.38.9)
+# Technical Guide — Business Observability Demonstrator
 
 > A hands-on guide for engineers, SEs, and developers who want to get the platform running and understand what's under the hood.
 
-> **Want the fast path?** Just run `sudo ./setup.sh` — it walks you through 7 guided prompts and does everything automatically. This guide explains what the script does and how to do it manually.
+> **Deployment:** use `./bizobs` from the repository root. The [README](README.md#deploy-and-operate) has full prerequisites and credential scopes; this guide explains the system and its technical details.
 
 ---
 
@@ -10,10 +10,10 @@
 
 The Business Observability Demonstrator is a two-part system:
 
-1. **The Demonstrator** — A Node.js server that dynamically spawns microservices, simulates customer journeys, runs AI agents for chaos injection and auto-remediation, and provides an AI-powered journey generation pipeline via GitHub Models.
+1. **The Demonstrator** — A Node.js control plane that schedules customer journeys across bounded manual and agentic worker pools, runs AI agents for chaos injection and auto-remediation, and provides an AI-powered journey generation pipeline via GitHub Models.
 2. **The Demonstrator UI** — A Dynatrace AppEngine app (React + Strato) that gives you a single-pane-of-glass inside Dynatrace to control everything, with two distinct pathways: **AI-powered** (GitHub Models) and **Manual** (copy/paste prompts).
 
-The Demonstrator runs on your host (EC2, VM, Codespace). The Demonstrator UI runs inside Dynatrace and talks to the Demonstrator through an **EdgeConnect** tunnel.
+The container runtime runs on a Linux host with systemd and Docker Compose. The UI runs inside Dynatrace and reaches the controller through EdgeConnect. The app generates real telemetry for simulated business activity; it does not process real customer transactions. See the [README](README.md) for use cases, a first-demo walkthrough, and the supported commands.
 
 ---
 
@@ -21,322 +21,74 @@ The Demonstrator runs on your host (EC2, VM, Codespace). The Demonstrator UI run
 <summary><h2>Architecture Overview</h2></summary>
 
 
-```
-┌──────────────────────────────────────────────────────────────────┐
-│                    Dynatrace Platform                            │
-│                                                                  │
-│  ┌──────────────────────────┐   ┌───────────────────────────┐    │
-│  │  Business Observability  │   │  Services / BizEvents /   │    │
-│  │  Demonstrator UI (AppEngine)    │   │  Dashboards / Problems    │    │
-│  └──────────┬───────────────┘   └───────────────────────────┘    │
-│             │ EdgeConnect Tunnel                  ▲              │
-│             │ (HTTPS → port 8080)                 │ OneAgent +   │
-│             │                                     │ OTLP         │
-└─────────────┼─────────────────────────────────────┼──────────────┘
-              │                                     │
-              ▼                                     │
-┌──────────────────────────────────────────────────────────────────┐
-│  Your Host (EC2 / VM / Codespace)                                │
-│                                                                  │
-│  ┌──────────────────────────────────────────────────────────┐    │
-│  │  Main Server (port 8080) — Express.js + Socket.IO        │    │
-│  │  ├── 20+ API route modules (100+ endpoints)              │    │
-│  │  ├── AI Generation Pipeline (GitHub Models proxy)        │    │
-│  │  ├── AI Agents: Nemesis (chaos), Fix-It (remediation),   │    │
-│  │  │     Librarian (memory/audit), Dashboard (BI deploy)   │    │
-│  │  ├── Feature Flag Manager (per-service isolation)        │    │
-│  │  ├── Journey Simulation Module                           │    │
-│  │  ├── MCP Server + PDF Export + Workflow Webhooks         │    │
-│  │  └── Dynatrace Event Ingestion + DT API Proxy            │    │
-│  └──────────────────────────────────────────────────────────┘    │
-│                          │                                       │
-│              spawns child processes (with --require otel.cjs)   │
-│                          ▼                                       │
-│  ┌──────────────────────────────────────────────────────────┐    │
-│  │  Dynamic Child Services (ports 8081–8740, 660 ports)     │    │
-│  │  Each = separate Node.js process with:                   │    │
-│  │  ├── Own Express server + /health endpoint               │    │
-│  │  ├── OpenTelemetry auto-instrumentation (otel.cjs)       │    │
-│  │  ├── Dynatrace OneAgent identity (unique DT_TAGS)        │    │
-│  │  ├── Per-service feature flags from main server          │    │
-│  │  └── Service-to-service call chaining                    │    │
-│  └──────────────────────────────────────────────────────────┘    │
-│                                                                  │
-│  ┌────────────────┐  ┌───────────┐  ┌────────────────────┐       │
-│  │  EdgeConnect   │  │  OneAgent │  │  Ollama (LLM)      │       │
-│  │  (tunnel)      │  │           │  │  llama3.2:1b       │       │
-│  └────────────────┘  └───────────┘  └────────────────────┘       │
-└──────────────────────────────────────────────────────────────────┘
+```text
+Dynatrace AppEngine UI
+        | EdgeConnect
+        v
+Controller :8080 ---- PostgreSQL durable scheduler
+                            |
+                     manual / agentic queues
+                       /             \
+              Node worker pool   Python/LangGraph pool --> Ollama
+                       \             /
+                        OTLP collector --> Dynatrace traces
+                        Event publisher --> Dynatrace business events
 ```
 
 </details>
 
 ---
 
-<details>
-<summary><h2>Prerequisites</h2></summary>
+## Deployment
 
-Before you start, make sure you have **all of these** ready. Items marked with ⚙️ are **installed automatically** by `sudo ./setup.sh` — you don't need to install them yourself.
+Use this sequence for a first install. Do not run `deploy.sh`, `setup.sh`, `npm start`, or Compose commands directly on the production host.
 
-| # | Component | Version | Why You Need It | How To Check |
-|---|-----------|---------|-----------------|--------------|
-| 1 | **Dynatrace Tenant** | Sprint or Managed | Receives all telemetry | You should have a `*.sprint.dynatracelabs.com` or `*.live.dynatrace.com` URL |
-| 2 | **Dynatrace API Token** | — | Demonstrator server sends events to DT | Create in DT: Settings → Access Tokens → Generate. Scopes: `events.ingest`, `metrics.ingest`, `openTelemetryTrace.ingest`, `entities.read` |
-| 3 | **EdgeConnect OAuth Client** | — | Authenticates the EdgeConnect tunnel | Create in DT: Settings → General → External Requests → Add EdgeConnect. DT generates the OAuth client ID, secret, and resource. |
-| 4 | **AppEngine Deploy OAuth Client** | — | Deploys the Demonstrator UI to Dynatrace AppEngine | Create in Account Management → IAM → OAuth clients. Scopes: `app-engine:apps:install`, `app-engine:apps:run`. Can reuse the EdgeConnect client if you add these scopes to it. |
-| 5 | **EC2 / VM / Host** | Linux recommended | Runs the Demonstrator server | SSH access, ports 8080–8200 open in Security Group (inbound not strictly required — EdgeConnect tunnels inbound) |
-| 6 | ⚙️ **Node.js** | v22+ | Server runtime — **installed by setup.sh** | `node --version` |
-| 7 | ⚙️ **Docker** | Latest | Runs EdgeConnect — **installed by setup.sh** | `docker --version` |
-| 8 | **Dynatrace OneAgent** | Latest | Auto-instruments every child service | `sudo systemctl status oneagent` or check Hosts in DT UI |
-| 9 | **Ollama** | Latest | Powers AI agents (Nemesis, Fix-It, Librarian) and dashboard generation | `ollama list` → should show `llama3.2:1b` |
-| 10 | **GitHub PAT** | — | Powers AI journey generation (GitHub Models) | Configure in Demonstrator UI → Settings → Copilot tab |
+### 1. Prepare
 
-### Recommended Server Size
+- Use a Linux host with systemd, local sudo access, Docker, and Docker Compose 2.24.4 or newer.
+- Install Node.js 22.13 or newer, Git, and curl.
+- Install Ollama and download `llama3.2:1b`.
+- Have Dynatrace access and the required ingest, Smartscape, EdgeConnect, and AppEngine credentials ready. Exact scopes and supported setup options are in the [README](README.md#first-install).
 
-Use these sizes as a practical baseline for this app:
-
-| Deployment Profile | vCPU | RAM | Storage | Notes |
-|---|---:|---:|---:|---|
-| **Minimum (demo / light use)** | 2 | 8 GB | 40 GB SSD | Good for short demos and low concurrency |
-| **Recommended (default for customer demos)** | 4 | 16 GB | 80 GB SSD | Best balance for journey simulation + AI features + OTel export |
-| **High-load (multiple concurrent users/journeys)** | 8 | 32 GB | 120 GB SSD | Use when running many child services and frequent AI generation |
-
-**Default recommendation:** use at least **4 vCPU / 16 GB RAM / 80 GB SSD**.
-
-**If using local Ollama heavily:** prioritize RAM. For larger local models, plan for **24–32 GB RAM**.
-
-> **Don't have a Dynatrace API Token yet?** Stop here and create one. Nothing will work without it.
-
-**✅ What you MUST have before setup:**
-- Items 1–5 (Dynatrace tenant, credentials, host with SSH access)
-- Item 8 (OneAgent — usually pre-installed on production hosts, but optional for demos)
-- Items 9–10 (optional — Ollama and GitHub PAT for AI features)
-
-**❌ What you DON'T need to install beforehand (setup.sh handles it):**
-- ⚙️ **Node.js** — setup.sh installs v22+ automatically
-- ⚙️ **Docker** — setup.sh installs automatically  
-- **Don't pre-install these** — setup.sh knows exactly what version to use
-
-Just start with `sudo ./setup.sh` and it will install everything else for you.
-
-</details>
-
----
-
-<details>
-<summary><h2>Getting Started</h2></summary>
-
-Follow these steps **in order**. Each step depends on the one before it.
-
-```
-Step 1: Clone & Install            ← Get the code (single unified repo)
-Step 2: Create DT Credentials      ← A: API Token + B: DT Platform Token + C: OAuth Clients
-Step 3–5: sudo ./setup.sh               ← Handles EdgeConnect, app deploy, build, and server start
-Step 6: Configure from Demonstrator UI    ← Wire everything together (private IP + Get Started checklist)
-```
-
-> **Shortest path:** Do Steps 1–2, then just run `sudo ./setup.sh` — it walks you through 7 guided prompts and does Steps 3–5 automatically.
-
----
-
-### Step 1: Clone & Setup
-
-This is a **single unified repo** — it contains both the Demonstrator (server) and the Demonstrator UI (AppEngine app).
+Run the prerequisite check from the repository root:
 
 ```bash
-sudo git clone https://github.com/LawrenceBarratt90/Business-Observability-Demonstrator.git
-cd Business-Observability-Demonstrator
-sudo chmod +x setup.sh
-sudo ./setup.sh
+./bizobs doctor
 ```
 
-The `setup.sh` script will walk you through 7 guided prompts and handle everything automatically: npm install, credential configuration, EdgeConnect setup, AppEngine deploy, and server startup.
+### 2. Install
 
-**Verify:** The script ends with a green "All done" message and the server running on port 8080.
-
----
-
-### Step 2: Create Dynatrace Credentials
-
-You need **3–4 credentials** — an API Token, a DT Platform Token for dtctl dashboard deployment, an EdgeConnect OAuth Client, and optionally a separate Deploy OAuth Client:
-
-| # | Credential | Type | Where To Create | What Uses It |
-|---|-----------|------|----------------|---------------|
-| A | **API Token** | `dt0c01.*` | Dynatrace tenant → Settings → Access Tokens | The **Demonstrator server** uses this to send events/metrics to Dynatrace |
-| B | **DT Platform Token (dtctl)** | `dt0s16.*` (recommended) | Dynatrace tenant token UI (platform token) | **Bespoke dashboard deployment via dtctl** (`/api/ai-dashboard/deploy-dtctl`) |
-| C | **EdgeConnect OAuth** | `dt0s10.*` or `dt0s02.*` | Dynatrace tenant → Settings → General → External Requests → EdgeConnect | **EdgeConnect** (tunnel). Can also be used for deploy if you add the right scopes. |
-| D | **Deploy OAuth**  | `dt0s10.*` or `dt0s02.*` | Separate client from Account Management → IAM → OAuth clients | **`dt-app deploy`** (app deployment to Dynatrace AppEngine) |
-
-For credential B (DT Platform Token used by dtctl), required scopes are:
-- `document:documents:write`
-- Recommended: `document:documents:read`
-- Optional (only if you want environment-wide sharing): `document:environment-shares:write`
-
----
-
-#### Credential A: API Token (for the Demonstrator server)
-
-**Create it in Dynatrace:**
-1. Go to your Dynatrace tenant
-2. Settings → Access Tokens → **Generate new token**
-3. Name: `BizObs Demonstrator`
-4. Add these scopes:
-   - `events.ingest`
-   - `metrics.ingest`
-   - `openTelemetryTrace.ingest`
-   - `entities.read`
-5. Click **Generate** → **copy the token** (you can't see it again)
-> 📸 **Screenshot: Access Tokens Page** 
-![Step 2 – Access Tokens](Screenshots/Step2-AccessTokens.png)
-> **You don't need to save this to a file.** `setup.sh` will ask for this token and create `.dt-credentials.json` automatically.
-
----
-
-#### Credential B: EdgeConnect OAuth Client
-
-This client is used for the EdgeConnect tunnel. Depending on your tenant, it may generate a `dt0s10.*` (environment-level) or `dt0s02.*` (account-level) client.
-
-**Create it in Dynatrace:**
-1. Go to your Dynatrace tenant
-2. **Settings → General → External Requests**
-3. Click **Add EdgeConnect** (or select an existing one)
-4. Name it (e.g. `bizobs-demonstrator`) — **remember this name, it must match what the script generates**
-5. DT will generate the OAuth credentials for you and show:
-   - **OAuth client ID**: `dt0s10.XXXXX` or `dt0s02.XXXXX`
-   - **OAuth client secret**: shown only once!
-   - **OAuth client resource**: `urn:dtenvironment:YOUR_TENANT_ID`
-6. **Click "Download edgeConnect.yaml"** — this gives you a pre-filled YAML with all the values
-
-![Step 6 – EdgeConnect](Screenshots/edgeconnect-setup.png)
-![Step 6 – EdgeConnect](Screenshots/edgeconnect-secure.png)
-
-
-> **Important:** The client secret is only shown once. Copy it or download the YAML immediately.
-
-**Optionally, make this same client work for deploy too:**
-1. Go to **Account Management** → **Identity & Access Management** → **OAuth clients**
-2. Click **Create Client**
-3. Input your **email address** and the description **Business Observability Demonstrator App Install**
-4. **Add these scopes**:
-   - `app-engine:apps:install` (required to deploy the app)
-   - `app-engine:apps:run` (required to run the app)
-5. Save
-![Step 6 – AppEngine](Screenshots/oAuth-appengine.png)
-![Step 6 – AppEngine](Screenshots/oAuth-appengine-final.png)
-
-
-> **If you can't add deploy scopes** (e.g. the client type doesn't allow it), use a separate account-level OAuth client for deploy. `setup.sh` will ask at prompt 6/6.
-
----
-
-### Steps 3–5: Deploy Everything
-
-> **Using `sudo ./setup.sh`?** It handles all of this automatically. The steps below are only needed if you're doing a manual setup.
-
-<details>
-<summary><strong>Manual Steps 3–5 (click to expand — not needed if you ran sudo ./setup.sh)</strong></summary>
-
-If you prefer to do things manually instead of `sudo ./setup.sh`:
+Clone the private repository, then run the installer as your normal user. It prompts for credentials locally; do not put secrets in command-line arguments.
 
 ```bash
-# 1. Copy the EdgeConnect YAML downloaded from DT External Requests page
-#    (or edit edgeconnect/edgeConnect.yaml with your OAuth client values)
-cp ~/Downloads/edgeConnect.yaml edgeconnect/edgeConnect.yaml
-
-# 2. Start EdgeConnect tunnel
-sudo bash edgeconnect/run-edgeconnect.sh
-
-# 3. Deploy Demonstrator UI (setup.sh passes creds automatically;
-#    for manual deploy, re-run: ./setup.sh)
-sudo npx dt-app deploy
-
-# 4. Build agents & start server
-sudo npm run build:agents
-sudo npm start
+git clone https://github.com/LawrenceBarratt90/Business-Observability-Demonstrator-Internal.git
+cd Business-Observability-Demonstrator-Internal
+./bizobs install
 ```
 
-> **Note:** `npx dt-app deploy` requires OAuth credentials in the environment. The easiest way is to run `sudo ./setup.sh` which sets them automatically. If you must deploy manually, export the deploy credentials:
-> ```bash
-> source setup.conf
-> export DT_APP_OAUTH_CLIENT_ID="$DEPLOY_OAUTH_CLIENT_ID"
-> export DT_APP_OAUTH_CLIENT_SECRET="$DEPLOY_OAUTH_CLIENT_SECRET"
-> sudo npx dt-app deploy
-> ```
+The installer bootstraps required configuration, preflights the containers, and performs a guarded handoff to the container deployment. It backs up existing state and rolls back if activation checks fail. For an existing host, the legacy `bizobs-server.service` must be running before migration.
 
-</details>
+### 3. Verify
 
-**Verify:**
 ```bash
-curl http://localhost:8080/api/health
+./bizobs status
 ```
 
-You should get:
-```json
-{"status":"ok","timestamp":"...","mainProcess":{"pid":...,"uptime":...,"port":8080},"childServices":[]}
-```
+Confirm the containers are healthy and the journey/service status is available. For troubleshooting, use `./bizobs logs`.
 
-The `childServices` array is empty — that's correct. **No services are spawned by default.** The server sits idle until you launch a journey from the Demonstrator UI.
+### 4. Connect the Dynatrace UI
 
-> **Want it to run in the background?** Use:
-> ```bash
-> sudo nohup npm start > server.log 2>&1 &
-> echo $! > server.pid
-> ```
-> Or set it up as a systemd service for auto-restart on reboot.
+Open **Dynatrace → Apps → Business Observability Demonstrator**. In **Settings → Config**, set:
 
----
+- Protocol: `HTTP`
+- Host: the Linux host's private IP address
+- Port: `8080`
 
-### Step 6: Configure from the Demonstrator UI
+Save and test the connection. In **Settings → EdgeConnect**, confirm the tunnel is connected and points to the same private IP. Then complete any remaining items in **Settings → Get Started**. OneAgent is optional for host telemetry; journey traces are sent through the OTLP collector.
 
-Open the Demonstrator app in Dynatrace (**Apps → Business Observability Demonstrator**).
+Go to **Home**, choose a template, and start a journey at a low rate. Stop it when the demo is complete.
 
-**6a. Go to Settings (gear icon) → Config tab:**
-
-| Field | Value | Example |
-|-------|-------|---------|
-| Protocol | `HTTP` | (not HTTPS — the server runs plain HTTP) |
-| Host / IP Address | Your **private IP** | `***.**.**.**` |
-| Port | `8080` | |
-
-Click **Save**, then click **Test**.
-
-![For Ui - Settings](Screenshots/demonstrator_ui-settings.png)
-
-> **If the test fails:**
-> - Make sure the Demonstrator server is running (Step 5)
-> - Make sure EdgeConnect is running and connected (Step 3c)
-> - Make sure you're using the **private IP**, not the public Elastic IP
-> - Wait 15 seconds and try again (EdgeConnect routing can take a moment to propagate)
-
-**6b. Go to Settings → EdgeConnect tab:**
-
-If EdgeConnect is already running (Step 3), you should see a green "EdgeConnect Connected" status. The host pattern should show your **private IP**.
-
-If it shows your public IP, click the EdgeConnect tab and update the **Host Pattern / Server IP** to your private IP.
-
-**6c. Go to Settings → Get Started tab:**
-
-This is a checklist that auto-detects your setup and lets you deploy Dynatrace configuration with one click per step:
-
-| Step | What It Does | What To Do |
-|------|-------------|------------|
-| **Configure Server IP** | Set the IP/hostname of your Demonstrator server | Should be green if you did 7a |
-| **Create EdgeConnect** | Registers EdgeConnect config in Dynatrace | Should be green if you did Step 3 |
-| **Deploy EdgeConnect** | Instructions for running EdgeConnect on your host | Should be green if EdgeConnect is up |
-| **Verify EdgeConnect Online** | Polls DT to confirm tunnel is active | Should be green if Step 3c passed |
-| **OneAgent Installed** | Verifies OneAgent is reporting from your host | Green if OneAgent is running |
-| **Test Connection** | Pings the Demonstrator server through the EdgeConnect tunnel | Click to test — should go green |
-| **OpenPipeline Pipeline** | Creates the BizEvents processing pipeline | Click **Deploy** |
-| **OpenPipeline Routing** | Configures routing rules for business events | Click **Deploy** |
-| **Business Event Capture Rule** | Deploys capture rules for OneAgent | Click **Deploy** |
-| **OneAgent Feature Flags** | Enables required OneAgent feature flags | Click **Deploy** |
-
-Work through from top to bottom. Each green checkmark means that step is configured correctly.
-![For Ui - Settings](Screenshots/getting-started-checklist.png)
-
-**Once all steps are green, you're ready.** Go to the **Home** tab, pick a template from the Template Library, and click **Run** to launch your first journey simulation.
-
-</details>
+For capacity limits and recovery procedures, see [CONTAINERIZATION.md](CONTAINERIZATION.md). For updates, use `./bizobs update` or `./bizobs upgrade` as described in the [README](README.md#daily-use).
 
 ---
 
@@ -350,17 +102,16 @@ Work through from top to bottom. Each green checkmark means that step is configu
    or enters custom company details
                     │
                     ▼
-2. Demonstrator spawns child services (one per journey step)
-   e.g. PatientRegistrationService (port 8081)
-        TriageAndAssessmentService (port 8082)
-        ClinicalConsultationService (port 8083)
+2. Durable scheduler dispatches journey steps to shared worker pools
+   logical services identify each journey step; they do not require
+   a permanent process or port per step
         ...
                     │
                     ▼
-3. Auto-load generates continuous traffic
+3. Workers execute steps and generate correlated traffic
    - Random customer profiles
    - Realistic timing between steps
-   - OneAgent captures each request as a bizevent
+   - OTLP traces and business events are exported to Dynatrace
                     │
                     ▼
 4. Dynatrace sees:
@@ -393,14 +144,18 @@ Each vertical includes 2 pre-built demo journeys. Each template includes: compan
 ![For Ui - Settings](Screenshots/template-library.png)
 
 
-### Per-Service Chaos Injection
+### Logical-Service Chaos Injection
 
 Chaos is injected through **feature flags**, not by killing processes:
 
+Targeted overrides take precedence over a journey's default zero-error settings and do not depend on a step-name pattern matching. Both manual and agentic workers consume targeted error rates. Worker-confirmed injected failures count as failed chaos iterations, not transport uncertainty; malformed or lost responses remain uncertain. At one run per minute, a short 50% injection can legitimately produce no failed sample: use a bounded 100% diagnostic experiment with sufficient duration when verifying the control path.
+
+This tenant requires Smartscape references on custom events, not classic `entitySelector`. Targeted chaos resolves the service's observed ID from automatic discovery and sends `dt.smartscape.service` plus `dt.smartscape_source.id/type`. A target that has not yet been detected is reported as a correlation failure rather than silently creating an environment-level event. HTTP 201 is not enough: event report statuses must be `OK`. Agents load event credentials from the controller state directory. If event correlation or a flag write fails, the experiment must not report success.
+
 ```
 ┌──────────────────────┐     GET /api/feature_flag?service=X     ┌─────────────┐
-│  Child Service       │ ──────────────────────────────────────► │ Main Server │
-│  (port 8082)         │ ◄────────────────────────────────────── │ (port 8080) │
+│  Shared Worker       │ ──────────────────────────────────────► │ Controller  │
+│  logical step: X     │ ◄────────────────────────────────────── │ :8080       │
 │                      │     { errors_per_transaction: 0.8 }     │             │
 │  if (Math.random()   │                                         │ Feature     │
 │    < errorRate)      │                                         │ Flag Store  │
@@ -408,7 +163,7 @@ Chaos is injected through **feature flags**, not by killing processes:
 └──────────────────────┘
 ```
 
-The Nemesis agent (Nemesis) sets error rates on specific services. Each service polls its own flags from the main server. Only the targeted service sees elevated errors — everything else stays healthy.
+The Nemesis agent configures faults against a logical service or journey step. Shared workers apply the configured behavior to matching work; unrelated journeys remain unaffected.
 
 7 chaos recipes:
 - `enable_errors` — Set error rate (10%–100%)
@@ -486,7 +241,7 @@ These events appear as deployment markers on the affected service in Dynatrace, 
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
-| `/api/health` | GET | Server health + child service list |
+| `/api/health` | GET | Controller health |
 | `/api/journey-simulation/simulate-journey` | POST | Launch a journey simulation |
 | `/api/admin/services/status` | GET | All service statuses |
 | `/api/admin/services/restart-all` | POST | Restart all core services |
@@ -576,15 +331,16 @@ Welcome Tab (Two Pathways)
 <details>
 <summary><h2>Persistence</h2></summary>
 
-| File | Contents | Survives Restart? |
-|------|----------|-------------------|
-| `.chaos-state.json` | Active chaos/feature flag overrides | ✅ |
-| `.port-allocations.json` | Service → port mappings | ✅ |
-| `.dt-credentials.json` | DT environment URL + API token | ✅ |
-| `saved-configs/*.json` | Journey templates + user configs | ✅ |
-| `memory/` | Librarian vector + history stores | ✅ |
-| `dashboards/saved/*.json` | Saved dashboard preset configurations (31 presets) | ✅ |
-| `data/field-repo.json` | Field definitions across all verticals (4800+ lines) | ✅ |
+| Store | Contents | Backup requirement |
+|---|---|---|
+| PostgreSQL `bizobs_production` | Journey definitions, desired load state, runs, leases, checkpoints | Back up the production database; legacy `.journey-loads.json` is not its source of truth |
+| Controller state volume at `/app/state` | Runtime credentials and chaos state | Private backup of `bizobs-local-controller-state` |
+| Controller memory/data volumes | Librarian history and field configuration | Back up `bizobs-local-controller-memory` and `bizobs-local-controller-data` |
+| Publisher volume at `/app/state` | Durable event outbox | Back up `bizobs-local-production-events` consistently with the runtime |
+| Host `.canary-secrets/` | Compose environment, worker/database secrets, ingest endpoint/token, migration record | Permission-restricted local backup; never commit or print secrets |
+| Repository configuration and migration snapshots | Templates, dashboards, preserved old-host files | Keep code/configuration and private migration backups separately |
+
+Normal container recreation preserves these stores. Deleting Docker volumes or running a legacy uninstall is not a safe reset procedure. Follow the [capacity and recovery runbook](CONTAINERIZATION.md) for the current verified scope; full disaster-recovery restore remains a separate validation gate.
 
 </details>
 
@@ -595,15 +351,21 @@ Welcome Tab (Two Pathways)
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| **"Cannot reach X.X.X.X:8080"** on Config tab | You're using the **public** Elastic IP | Change to your **private IP** (`hostname -I \| awk '{print $1}'`). AWS doesn't support NAT hairpin — see Step 6a |
-| **EdgeConnect shows offline** | OAuth creds wrong, name mismatch, or EdgeConnect not running | Check `sudo docker logs edgeconnect-bizobs`. The `name:` in `edgeConnect.yaml` must match the EdgeConnect name in DT UI (e.g. `bizobs-demonstrator`). Re-run `sudo ./setup.sh`. Double-check `client_id`, `client_secret`, `resource` in YAML (Step 2B → Step 3a) |
+| **"Cannot reach X.X.X.X:8080"** on Config tab | You're using the **public** Elastic IP | Change to your **private IP** (`hostname -I \| awk '{print $1}'`). AWS doesn't support NAT hairpin — see [Deployment](#deployment) |
+| **EdgeConnect shows offline** | OAuth credentials or EdgeConnect name mismatch | Check `docker logs edgeconnect-bizobs`; the EdgeConnect name must match Dynatrace. Re-run `./bizobs install` only if this host has not completed migration. |
 | **Test connection fails but EdgeConnect is green** | Server not running, or host pattern not registered | 1) Verify server: `curl http://localhost:8080/api/health` 2) Wait 15s and retry (propagation delay) 3) Ensure private IP is the host pattern |
-| **No services in Dynatrace** | OneAgent not installed or feature flags not enabled | Run Get Started checklist in Demonstrator UI — deploy OneAgent Feature Flags step |
+| **No logical services in Dynatrace** | Journey not executed or worker OTLP export unavailable | Run a journey, check `./bizobs status`, then inspect `./bizobs logs collector` and worker logs. Pooled trace export does not require OneAgent. |
+| **Only the first services are detected** | Execution fails before later steps, even though inventory lists the full definition | Inspect the failed step and active semantic faults. Run a healthy baseline first; do not force rejected transactions to pass. Step-targeted faults must fail only at `semanticFaultStepName`. |
+| **Primary tags missing** | Old worker image, missing journey metadata, or tenant service mapping | Update workers, execute the journey, and inspect fresh logical-service span resource attributes. See the primary-tag section below. |
 | **Demonstrator UI shows "Connection failed"** | Server IP not configured or EdgeConnect not tunneling | Settings → Config tab → set private IP + Test. Settings → EdgeConnect tab → verify green |
 | **Chaos injection sends 200+ events** | `entitySelector` too broad (old bug) | Fixed in v2.9.10+ — now scoped to target service name |
-| **AI agents don't respond** | Ollama not running or model not pulled | `ollama pull llama3.2:1b` and `curl http://localhost:11434/api/tags` to verify |
+| **Agentic steps fail** | Missing model files, model timeout, or valid business rejection | Use `./bizobs doctor`, `./bizobs logs model`, and `./bizobs logs agentic-worker`. The model container is internal; its port is not exposed on the host. |
+| **Agentic steps return HTTP 502** | Event publisher rejected the step event (older publisher accepted only trace flags `00`/`01`) or the worker lost the model | `./bizobs logs agentic-worker` now shows the traceback and the publisher's reply. Rebuild with `./bizobs update`. |
+| **Install fails: "Trace-ingest permission check failed: HTTP 400"** | Older `prepare-canary-telemetry.js` produced `//api/v2/otlp` for a tenant URL without a path | Update the checkout; if the token itself is rejected the status is 401/403, not 400. |
+| **A migration stopped part-way** | Failed check or rolled-back cutover | Run `./bizobs deploy` again; it resumes, and retries once after a rollback. Output is in `~/.local/state/bizobs/migration-*.log`. |
+| **Disk fills up on a legacy host** | OneAgent writes one log per spawned Node process under `/var/log/dynatrace/oneagent/nodejs` | UPGRADE.md, Housekeeping. Pooled deployments no longer spawn per-step processes. |
 | **AI generation fails** | GitHub PAT not configured or expired | Configure in Demonstrator UI → Settings → Copilot tab. Ensure PAT has access to GitHub Models |
-| **`npx dt-app deploy` fails** | Missing credentials, wrong scope, or wrong directory | Re-run `sudo ./setup.sh` (it sets credentials automatically). Ensure the OAuth client has `app-engine:apps:install` + `app-engine:apps:run` scopes (Step 2B). Run from project root, not `edgeconnect/` |
+| **`./bizobs ui` fails** | Missing deploy OAuth scope or unchanged AppEngine version | Add `app-engine:apps:install` and `app-engine:apps:run`; increment `app.version`, then retry from the repository root. |
 | **Settings won't save (400 error)** | Sprint environment app-settings API limitation | App falls back to localStorage automatically — safe to ignore |
 | **`api_endpoint_host` rejected** | Using tenant URL instead of AppEngine URL | Use `YOUR_TENANT.sprint.apps.dynatracelabs.com` (with `.apps.`), not `YOUR_TENANT.sprint.dynatracelabs.com` |
 
@@ -612,48 +374,13 @@ Welcome Tab (Two Pathways)
 ---
 
 <details>
-<summary><h2>Full Removal & Reinstall</h2></summary>
+<summary><h2>Recovery and Removal</h2></summary>
 
-To completely remove the Demonstrator from a host and start fresh, use the included `uninstall.sh` script.
+For routine changes use `./bizobs update` or `./bizobs upgrade`, not uninstall/reinstall. If the controller is unavailable, inspect `./bizobs status` and `./bizobs logs`, then use `./bizobs restart controller`. Install refuses to restage an existing production configuration.
 
-### Uninstall (keep Ollama)
+`./bizobs rollback` is only for a migrated host with its preserved legacy service and migration record. It stops pooled journey owners before restoring the old host backend. Do not start the old systemd unit yourself.
 
-```bash
-cd /home/ec2-user/Business-Observability-Demonstrator
-sudo bash uninstall.sh
-```
-
-### Uninstall (remove everything including Ollama)
-
-```bash
-cd /home/ec2-user/Business-Observability-Demonstrator
-sudo bash uninstall.sh --all
-```
-
-### What the uninstall does
-
-| Step | Action |
-|------|--------|
-| 1 | Stops the BizObs server (PID file + process kill) |
-| 2 | Stops & removes the EdgeConnect Docker container and image |
-| 3 | Removes the log-cleanup cron job |
-| 4 | *(Optional with `--all`)* Stops & removes Ollama and its models |
-| 5 | Deletes the entire project directory |
-
-### Reinstall from Git
-
-After uninstalling, clone and run setup:
-
-```bash
-cd /home/ec2-user
-sudo git clone https://github.com/LawrenceBarratt90/Business-Observability-Demonstrator.git
-cd Business-Observability-Demonstrator
-sudo ./setup.sh
-```
-
-The `setup.sh` script will prompt for your Dynatrace credentials and handle everything: Node.js, npm install, EdgeConnect, AppEngine deploy, and server startup.
-
-> **Tip:** If you saved a `setup.conf` previously, copy it into the new clone before running `sudo ./setup.sh` to skip credential prompts.
+The legacy `uninstall.sh` does not provide a verified removal/restore workflow for the pooled runtime. Full removal is destructive: first back up the database, persistent volumes, credentials, and migration records and agree which data to retain. Never delete volumes as a routine fix.
 
 </details>
 
@@ -663,6 +390,8 @@ The `setup.sh` script will prompt for your Dynatrace credentials and handle ever
 <summary><h2>Log Housekeeping</h2></summary>
 
 The Demonstrator includes automatic log rotation to prevent disk fills.
+
+Production container logs are size-limited by Compose. Use `./bizobs logs [SERVICE]`. The commands below apply only to legacy host/bootstrap logs, not the container event outbox or database.
 
 ### Manual cleanup
 
@@ -691,6 +420,8 @@ sudo bash scripts/log-cleanup.sh --uninstall
 | `dist/logs/agents.log` | Truncated when >50MB |
 | `~/.npm/_logs/` | Debug logs older than 7 days deleted |
 
+The script does not clean `/var/log/dynatrace/oneagent/nodejs`. On a host that ran the legacy backend this directory can reach tens of GB; use the command in [UPGRADE.md](UPGRADE.md#5-housekeeping).
+
 </details>
 
 ---
@@ -698,76 +429,16 @@ sudo bash scripts/log-cleanup.sh --uninstall
 <details>
 <summary><h2>Updating</h2></summary>
 
-To update the Demonstrator after code changes without a full reinstall, use the included `update.sh` script.
-
-> **Note:** The update commands pull the latest code and redeploy. You don't need to re-install Node.js, Docker, or any dependencies — the update script handles everything. Just run the command and it will use whatever versions and tools are already on your machine.
-
-### Simplest command (any machine/path)
+Follow [UPGRADE.md](UPGRADE.md). In short:
 
 ```bash
-cd /path/to/Business-Observability-Demonstrator && bash scripts/update-any-machine.sh --ui
+git status --short              # must be clean for upgrade
+./bizobs upgrade                # fast-forward Internal main, then rebuild and restart
+./bizobs ui                     # only after bumping app.version in app.config.json
+./bizobs status                 # verify: durable true, no errors, all containers healthy
 ```
 
-Modes:
-
-```bash
-bash scripts/update-any-machine.sh --ui         # AppEngine UI only
-bash scripts/update-any-machine.sh --server     # Server only
-bash scripts/update-any-machine.sh --all        # Server + AppEngine UI
-bash scripts/update-any-machine.sh --no-restart # Pull + build, no restart
-```
-
-### In-place upgrade (recommended, no fresh install)
-
-```bash
-set -euo pipefail
-
-REPO_DIR="/home/ec2-user/Dynatrace-Business-Observability-Forge"
-BRANCH="main"
-
-cd "$REPO_DIR"
-git fetch origin "$BRANCH"
-git checkout "$BRANCH"
-git pull --ff-only origin "$BRANCH"
-bash scripts/update-any-machine.sh --server
-./status.sh
-```
-
-### Update everything (server + AppEngine UI)
-
-```bash
-sudo bash update.sh
-```
-
-### Server-side only (skip AppEngine deploy)
-
-```bash
-sudo bash update.sh --server
-```
-
-### AppEngine UI only (hot deploy — users don't need to restart)
-
-```bash
-sudo bash update.sh --ui
-```
-
-### Pull + build without restarting
-
-```bash
-sudo bash update.sh --no-restart
-```
-
-### What the update does
-
-| Step | Action | Flag to skip |
-|------|--------|--------------|
-| 1 | `git pull` from configured remote (stashes local changes first) | — |
-| 2 | `npm install` (only if package.json changed) | — |
-| 3 | Compile TypeScript agents (`npm run build:agents`) | `--ui` |
-| 4 | Stop → start server (with log rotation) | `--ui` or `--no-restart` |
-| 5 | `npx dt-app build && npx dt-app deploy` (reads setup.conf for OAuth creds) | `--server` |
-
-> **AppEngine deploys are hot** — the app updates in Dynatrace immediately. Users just refresh the page; no need to restart anything.
+Use `./bizobs update` to rebuild without pulling. Hosts still on the legacy per-step backend must first migrate (UPGRADE.md, Path A). The historical `update.sh` and `scripts/update-any-machine.sh` commands are not supported for the pooled deployment.
 
 </details>
 
@@ -792,14 +463,42 @@ sudo bash update.sh --no-restart
 ---
 
 <details>
-<summary><h2>OpenTelemetry (OTel) in Child Services</h2></summary>
+<summary><h2>OpenTelemetry (OTel) in Worker Containers</h2></summary>
 
-Child services are spawned with `--require otel.cjs` so they get full OpenTelemetry auto-instrumentation from startup. Each child process receives its own `OTEL_SERVICE_NAME` environment variable matching its Dynatrace service name, ensuring traces appear under the correct service identity in Dynatrace.
+The shared worker containers emit telemetry with logical journey-step context, so Dynatrace can distinguish services without a permanent process per step. Worker telemetry is sent through the local OTLP collector to Dynatrace.
 
-The `otel.cjs` bootstrap:
-- Registers `HttpInstrumentation` and `UndiciInstrumentation` for all HTTP and native-fetch calls
-- Tags Ollama spans with `gen_ai.*` semantic conventions (`gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.response.model`)
-- Uses OTLP/HTTP exporter to send traces to the local OneAgent endpoint
+Manual steps use the Node OpenTelemetry SDK; agentic steps use the Python SDK and include linked model spans with `gen_ai.*` attributes. The collector forwards OTLP traces to Dynatrace. Business events are accepted by a separate durable publisher; they are not dependent on OneAgent capturing each step request.
+
+### Primary Tags
+
+Logical-step service resources export these fields in both execution modes:
+
+| Resource attribute | Journey field |
+|---|---|
+| `primary_tags.company` | `companyName` |
+| `primary_tags.journey_type` | `journeyType` |
+| `primary_tags.domain` | `domain` |
+| `primary_tags.industry` | `industryType` |
+
+Normalization matches the legacy backend: lowercase, with each non-alphanumeric character replaced by `_`; missing fields become `unknown`. Provider caches include this metadata so edits are reflected on subsequent runs. The shared pool itself has no single customer identity.
+
+Fresh manual and agentic spans were verified with all four attributes and new-service detection (`dt.smartscape.service`). Four scoped OpenPipeline primary Grail tag rules now extract the tags from `bizobs.primary.*`; a source-only probe confirmed actual extraction. Deploy/check them with `./bizobs tags` and `./bizobs tags --check` using the intended dtctl tenant and settings read/write permissions. Existing service-detection rules and span routing remain unchanged.
+
+Detected service nodes require a separate enrichment path in this tenant. The production controller now performs that discovery and tag-only upsert automatically using the configured platform token, without host dtctl. It queries only executed BizObs spans, uses their actual service IDs, retries delayed discovery, and deduplicates unchanged updates. `/api/service-tags/status` reports last success, last error, and synced count. The upsert protocol submits only the four tags with `update_lifetime: false`; it does not manufacture IDs or overwrite names, security context, or relationships. Manual `./bizobs tags --sync` remains available for operator repair. An extraction-disabled probe demonstrated that generic node-extraction hashes differ from built-in service IDs; that probe and its routing were removed rather than creating duplicate nodes.
+
+Generate Services uses durable registration without a synchronous trial run and prepares a healthy runtime baseline. Pasted semantic exception flags, step error flags, and enabled chaos directives are deactivated in a cloned definition; blueprint types and the original input are retained. Fault injection is an explicit later action. API callers that need one-off execution can set `registerOnly: false`; load-runner requests retain execution semantics. No failed execution is relabelled successful: the change happens to demo inputs before execution. Genuine model rejections and infrastructure failures remain visible.
+
+### Trace and Service Flow
+
+Scheduled runs have an exported scheduler CONSUMER root; one-off HTTP execution uses a SERVER entry span. Production enables `SCHEDULER_STEP_HANDOFFS=true`. The scheduler calls step 1 normally. For later steps it authorizes a `/v1/steps/dispatch` request on the preceding logical service, which makes a real HTTP POST to the next logical service endpoint. The previous service's tracer emits the outbound CLIENT span; the target SERVER span inherits it. The target response and trace context return to the scheduler for a durable checkpoint before the next handoff.
+
+Both manual and agentic handoffs enforce adjacent identities from the full journey, matching run/step IDs, internal-only target URLs, bounded forwarding and execution concurrency, and deadlines. Forwarding does not re-execute the preceding business step. A downstream rejection stops the run; transport ambiguity remains uncertain rather than blindly replayed. Logical services still share bounded worker containers, not permanent per-step processes.
+
+In the new service model, inspect `dt.smartscape.service`; classic `dt.entity.service` can be absent. Use `toString(trace.id)`, `toString(span.id)`, and `toString(span.parent_id)` to check the complete parent chain. The first five manual services should have HTTP outbound calls to the next step; the sixth has no next-step call. Agentic services may additionally call the model.
+
+Automatic discovery joins scheduler or worker-owned CLIENT spans to worker SERVER spans by trace and parent IDs. It persists observed dynamic `calls` edges with detected SERVICE IDs, original timestamps and `update_lifetime: false`, never inventing edges from the definition. `/api/service-tags/status` reports `syncedCalls` and query/ingest errors. Direct step-to-step edges and scheduler control edges can both appear; historical time windows may include the older scheduler-only mode.
+
+After rollout, finite three-step manual and two-step agentic executions completed in the tenant. Each trace had exactly one exported root, no missing parents, matched CLIENT-to-SERVER edges for every logical step, and all four primary-tag attributes. The Very Group finance journey subsequently verified all six logical services on one scheduled-run trace after establishing a healthy demo baseline. The runtime now respects semantic fault step targeting; enabled faults still reject the targeted step truthfully. Saved fault templates remain separate from that baseline. The Services UI rendering itself was not inspected.
 
 </details>
 

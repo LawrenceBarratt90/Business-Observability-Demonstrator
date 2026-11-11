@@ -6,7 +6,7 @@
 
 import express from 'express';
 import http from 'http';
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { Server as SocketIOServer } from 'socket.io';
 import cors from 'cors';
 import compression from 'compression';
@@ -19,9 +19,11 @@ import crypto from 'crypto';
 import fs from 'fs/promises';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import readline from 'readline';
-import { ensureServiceRunning, getServiceNameFromStep, getServicePort, stopAllServices, stopCustomerJourneyServices, getChildServices, getChildServiceMeta, performHealthCheck, getServiceStatus, cleanupOrphanedServiceProcesses, getDormantServices, clearDormantServices, clearDormantServicesForCompany, blockCompany, unblockCompany } from './services/service-manager.js';
+import { ensureServiceRunning, getServiceNameFromStep, getServicePort, stopAllServices, stopCustomerJourneyServices, getChildServices, getChildServiceMeta, performHealthCheck, getServiceStatus, cleanupOrphanedServiceProcesses, getDormantServices, getDormantCompanyNames, clearDormantServices, clearDormantServicesForCompany, blockCompany, unblockCompany, recordServiceRequest, getStartupRestoreList } from './services/service-manager.js';
 import portManager from './services/port-manager.js';
 import { startAutoLoadWatcher, stopAutoLoadWatcher, stopAllAutoLoads, getAutoLoadStatus, stopAutoLoad } from './services/auto-load.js';
+import { initializeDefaultServices } from './services/startup-initializer.js';
+import { createServiceTagSync } from './services/service-tag-sync.js';
 
 import journeyRouter from './routes/journey.js';
 import simulateRouter from './routes/simulate.js';
@@ -32,13 +34,15 @@ import serviceProxyRouter from './routes/serviceProxy.js';
 import journeySimulationRouter from './routes/journey-simulation.js';
 import configRouter from './routes/config.js';
 import loadrunnerRouter from './routes/loadrunner-integration.js';
-import loadrunnerServiceRouter from './routes/loadrunner-service.js';
+import loadrunnerServiceRouter, { restoreJourneyLoads, stopJourneyLoads } from './routes/loadrunner-service.js';
 import oauthRouter from './routes/oauth.js';
 import aiDashboardRouter from './routes/ai-dashboard.js';
 import aiGenerateRouter from './routes/ai-generate.js';
 import businessFlowRouter from './routes/business-flow.js';
 import pdfExportRouter from './routes/pdf-export.js';
 import systemMaintenanceRouter from './routes/system-maintenance.js';
+import { createDtAdminRouter } from './routes/dt-admin-routes.js';
+import { createDtProxyRouter } from './routes/dt-proxy-routes.js';
 // AI Agent Routes (compiled from TypeScript in dist/)
 import nemesisRouter from './dist/routes/gremlin.js';
 import fixitRouter from './dist/routes/fixit.js';
@@ -47,11 +51,17 @@ import autonomousRouter from './dist/routes/autonomous.js';
 import workflowWebhookRouter from './dist/routes/workflow-webhook.js';
 // Autonomous Agent Control Functions — loaded dynamically to avoid blocking server if agents not compiled
 let startNemesisScheduler = null;
+let ceoAgent = null;
 try {
   const autoSched = await import('./dist/agents/gremlin/autonomousScheduler.js');
   startNemesisScheduler = autoSched.startScheduler;
 } catch (e) {
   console.warn('⚠️  Nemesis scheduler not available (compile agents first):', e.message);
+}
+try {
+  ceoAgent = await import('./dist/agents/ceo/ceoAgent.js');
+} catch (e) {
+  console.warn('⚠️  CEO agent not available (compile agents first):', e.message);
 }
 // Fix-It detector available but not auto-started (triggered via workflow webhook instead)
 // import { startDetector as startFixitDetector } from './dist/agents/fixit/problemDetector.js';
@@ -59,6 +69,20 @@ import mcpServerRouter from './routes/mcp-server.js';
 import provisionAccessRouter from './routes/provision-access.js';
 import { injectDynatraceMetadata, injectErrorMetadata, propagateMetadata, validateMetadata, createBusinessEventMetadata } from './middleware/dynatrace-metadata.js';
 import { performComprehensiveHealthCheck } from './middleware/observability-hygiene.js';
+import { normalizeDtEnvironmentUrl } from './lib/dynatrace-url.js';
+import { groupPooledInventory } from './services/pooled-inventory.js';
+import { sendDynatraceEvent as sendDynatraceEventLib } from './lib/dt-events.js';
+import {
+  applyEnvCredentialOverrides,
+  clearDtCredentialsFile,
+  createDtCredentialsStore,
+  getDtCredentialStatus,
+  getMaskedToken,
+  loadDtCredentialsFromFile,
+  persistDtCredentialsToFile,
+} from './lib/credentials.js';
+import { setFeatureFlags, setOllamaMode } from './config/runtime-config.js';
+import { runtimeStatePath } from './lib/runtime-state.js';
 // MongoDB integration removed
 
 dotenv.config();
@@ -149,19 +173,18 @@ const featureFlags = {
   cacheEnabled: true
 };
 
-// Make feature flags available globally for journey simulation
-global.featureFlags = featureFlags;
+setFeatureFlags(featureFlags);
 
 // ============================================
 // Dynatrace Credential Storage (persisted to file)
 // ============================================
-const DT_CREDS_FILE = path.join(__dirname, '.dt-credentials.json');
-const dtCredentials = {
-  environmentUrl: null,
-  apiToken: null,
-  configuredAt: null,
-  configuredBy: 'none' // 'ui', 'env', 'api'
-};
+const DT_CREDS_FILE = process.env.DT_CREDENTIALS_FILE || runtimeStatePath(__dirname, '.dt-credentials.json');
+const dtCredentials = createDtCredentialsStore();
+const serviceTagSync = process.env.BIZOBS_AUTO_SERVICE_TAGS === 'true' ? createServiceTagSync({
+  baseUrl: process.env.DT_OTLP_BASE_URL,
+  tokenFile: process.env.BIZOBS_SMARTSCAPE_TOKEN_FILE,
+}) : null;
+globalThis.resolveLogicalServiceId = name => serviceTagSync?.getServiceId(name);
 
 const startupState = {
   credentialsResolved: false,
@@ -174,44 +197,35 @@ const startupState = {
   startupCompletedAt: null,
 };
 
-// Load persisted credentials from file (if exists)
-try {
-  if (existsSync(DT_CREDS_FILE)) {
-    const saved = JSON.parse(readFileSync(DT_CREDS_FILE, 'utf-8'));
-    dtCredentials.environmentUrl = saved.environmentUrl || null;
-    dtCredentials.apiToken = saved.apiToken || null;
-    dtCredentials.configuredAt = saved.configuredAt || null;
-    dtCredentials.configuredBy = saved.configuredBy || 'ui';
-    console.log(`[DT Credentials] Loaded from file: ${dtCredentials.environmentUrl}`);
-  }
-} catch (e) {
-  console.warn('[DT Credentials] Could not load saved credentials:', e.message);
-}
+// Cache TTL raised to 30s to handle the EdgeConnect tunnel overhead when 100+
+// child services are running. Cold payload takes 8-16s; caching avoids repeated
+// full transmissions on every AppEngine request.
+const HEALTH_RESPONSE_CACHE_TTL_MS = 30000;
+let healthResponseCache = {
+  expiresAt: 0,
+  payload: null,
+};
 
-// Override with environment variables if set
-if (process.env.DT_ENVIRONMENT || process.env.DYNATRACE_URL) {
-  dtCredentials.environmentUrl = process.env.DT_ENVIRONMENT || process.env.DYNATRACE_URL;
-  dtCredentials.configuredBy = 'env';
-}
-if (process.env.DT_API_TOKEN) {
-  // Prefer explicit API token for event/environment ingest endpoints.
-  dtCredentials.apiToken = process.env.DT_API_TOKEN;
-  dtCredentials.configuredBy = 'env';
-} else if (!dtCredentials.apiToken && process.env.DT_PLATFORM_TOKEN) {
-  // Fallback only when no API token exists (some environments use OAuth bearer-style tokens).
-  dtCredentials.apiToken = process.env.DT_PLATFORM_TOKEN;
-  dtCredentials.configuredBy = 'env';
-}
+const SERVICES_STATUS_CACHE_TTL_MS = 30000;
+let servicesStatusCache = {
+  expiresAt: 0,
+  payload: null,
+};
+
+const BY_COMPANY_CACHE_TTL_MS = 30000;
+let byCompanyCache = {
+  expiresAt: 0,
+  payload: null,
+};
+
+const INVENTORY_CACHE_TTL_MS = 30000;
+const inventoryCache = {};
+
+loadDtCredentialsFromFile(DT_CREDS_FILE, dtCredentials);
+applyEnvCredentialOverrides(dtCredentials, process.env);
 
 // Log credential status at startup
-const credentialStatus = {
-  environmentUrlSet: !!dtCredentials.environmentUrl,
-  apiTokenSet: !!dtCredentials.apiToken,
-  configuredBy: dtCredentials.configuredBy,
-  source: dtCredentials.configuredBy === 'env' ? 'Environment Variables' : 
-          dtCredentials.configuredBy === 'ui' ? 'Saved File (.dt-credentials.json)' : 'Not Configured',
-  ready: !!dtCredentials.environmentUrl && !!dtCredentials.apiToken
-};
+const credentialStatus = getDtCredentialStatus(dtCredentials);
 console.log(`[🔑 DT Credentials] Startup Status:`, credentialStatus);
 if (!credentialStatus.ready) {
   console.warn(`[🔑 DT Credentials] ⚠️  Dynatrace integration NOT READY. Set DT_ENVIRONMENT and DT_PLATFORM_TOKEN env vars, or use UI Settings to configure.`);
@@ -220,13 +234,7 @@ if (!credentialStatus.ready) {
 // Helper to persist credentials to file
 async function saveDtCredentialsToFile() {
   try {
-    await fs.writeFile(DT_CREDS_FILE, JSON.stringify({
-      environmentUrl: dtCredentials.environmentUrl,
-      apiToken: dtCredentials.apiToken,
-      otelToken: dtCredentials.otelToken || null,
-      configuredAt: dtCredentials.configuredAt,
-      configuredBy: dtCredentials.configuredBy
-    }, null, 2));
+    await persistDtCredentialsToFile(DT_CREDS_FILE, dtCredentials);
     console.log('[DT Credentials] Saved to file');
   } catch (e) {
     console.error('[DT Credentials] Failed to save to file:', e.message);
@@ -239,7 +247,107 @@ async function saveDtCredentialsToFile() {
 // OLLAMA_MODE: 'full' (default) = use Ollama for AI features
 //              'disabled' = skip Ollama, use rule-based/template fallbacks
 const OLLAMA_MODE = (process.env.OLLAMA_MODE || 'full').toLowerCase();
-global.ollamaMode = OLLAMA_MODE;
+setOllamaMode(OLLAMA_MODE);
+
+async function waitForHttpHealthCheck(url, timeoutMs = 30000, intervalMs = 1000) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+      if (res.ok) {
+        return true;
+      }
+    } catch (error) {
+      // Keep retrying until the service is ready.
+    }
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+
+  return false;
+}
+
+async function ensureLangGraphServiceRunning() {
+  const configuredUrl = process.env.LANGGRAPH_SERVICE_URL || process.env.PYTHON_LANGGRAPH_URL;
+
+  if (configuredUrl) {
+    console.log(`[LangGraph] Using configured service URL: ${configuredUrl}`);
+    return;
+  }
+
+  if ((process.env.OLLAMA_MODE || 'full').toLowerCase() === 'disabled') {
+    console.log('[LangGraph] OLLAMA_MODE=disabled — skipping automatic Python LangGraph startup');
+    return;
+  }
+
+  const servicePort = process.env.LANGGRAPH_PORT || '8001';
+  const serviceUrl = `http://localhost:${servicePort}`;
+  const serviceDir = path.join(__dirname, 'python-agent');
+  const venvPython = path.join(__dirname, '.venv', 'bin', 'python');
+  const venvHasUvicorn = existsSync(venvPython) && (() => {
+    try {
+      execFileSync(venvPython, ['-c', 'import uvicorn'], { stdio: 'ignore' });
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  const pythonExecutable = process.env.PYTHON_BIN || (venvHasUvicorn ? venvPython : 'python3');
+
+  try {
+    const ready = await waitForHttpHealthCheck(`${serviceUrl}/health`, 2500, 250);
+    if (ready) {
+      process.env.LANGGRAPH_SERVICE_URL = serviceUrl;
+      process.env.PYTHON_LANGGRAPH_URL = serviceUrl;
+      console.log(`[LangGraph] Python service already reachable at ${serviceUrl}`);
+      return;
+    }
+  } catch (error) {
+    // Keep going to start the service locally.
+  }
+
+  console.log(`[LangGraph] Starting Python LangGraph service on ${serviceUrl}`);
+  const child = spawn(pythonExecutable, ['-m', 'uvicorn', 'langgraph_agent_service:app', '--host', '0.0.0.0', '--port', String(servicePort)], {
+    cwd: serviceDir,
+    env: {
+      ...process.env,
+      LANGGRAPH_PORT: String(servicePort),
+      LANGGRAPH_SERVICE_URL: serviceUrl,
+      PYTHON_LANGGRAPH_URL: serviceUrl,
+      PYTHONUNBUFFERED: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  global.__langGraphServiceProcess = child;
+
+  child.stdout?.on('data', (chunk) => {
+    const text = chunk.toString();
+    if (text.trim()) {
+      console.log(`[LangGraph] ${text.trim()}`);
+    }
+  });
+
+  child.stderr?.on('data', (chunk) => {
+    const text = chunk.toString();
+    if (text.trim()) {
+      console.warn(`[LangGraph] ${text.trim()}`);
+    }
+  });
+
+  child.on('exit', (code, signal) => {
+    console.warn(`[LangGraph] Python service exited with code=${code} signal=${signal || 'none'}`);
+  });
+
+  const started = await waitForHttpHealthCheck(`${serviceUrl}/health`, 30000, 1000);
+  if (started) {
+    process.env.LANGGRAPH_SERVICE_URL = serviceUrl;
+    process.env.PYTHON_LANGGRAPH_URL = serviceUrl;
+    console.log(`[LangGraph] Ready: ${serviceUrl}`);
+    return;
+  }
+
+  console.warn(`[LangGraph] Could not confirm health at ${serviceUrl}; falling back to direct Node.js agentic execution if needed.`);
+}
 
 if (OLLAMA_MODE === 'disabled') {
   console.log('[Ollama] 🚫 OLLAMA_MODE=disabled — AI features will use rule-based fallbacks');
@@ -324,196 +432,59 @@ async function promptForCredentials() {
   }
 }
 
-// Helper: resolve internal service name to Dynatrace entity name and build entitySelector
-function buildEntitySelector(serviceNames) {
-  if (!serviceNames || serviceNames.length === 0) return null;
-  
+function getUniqueDynatraceEntityNames(serviceNames) {
+  if (!serviceNames || serviceNames.length === 0) return [];
+
   const metadata = getChildServiceMeta();
-  
-  // Map internal names to Dynatrace process group names
   const dtNames = serviceNames.map(name => {
     const meta = metadata[name];
-    // Use baseServiceName from metadata, or strip the company suffix as fallback
+    // Use baseServiceName from metadata, or strip the company suffix as fallback.
     return meta?.baseServiceName || name.replace(/-[^-]*$/, '');
   });
-  
-  // Deduplicate (multiple internal services may map to same DT entity)
-  const uniqueNames = [...new Set(dtNames)];
-  
+
+  return [...new Set(dtNames)];
+}
+
+// Helper: resolve internal service name to Dynatrace entity name and build entitySelector
+function buildEntitySelector(serviceNames) {
+  if (process.env.BIZOBS_DEFAULT_POOLED_EXECUTION === 'true') {
+    const service = [...new Set(serviceNames.filter(Boolean))][0];
+    return service ? `type(SERVICE),entityName.equals(${JSON.stringify(service)})` : null;
+  }
+  const uniqueNames = getUniqueDynatraceEntityNames(serviceNames);
+  if (uniqueNames.length === 0) return null;
+
   // Use startsWith because Dynatrace names entities like:
   //   "CheckoutAndPaymentService (CheckoutAndPaymentService-node)"
   // so equals("CheckoutAndPaymentService") won't match
   if (uniqueNames.length === 1) {
     return `type("PROCESS_GROUP_INSTANCE"),entityName.startsWith("${uniqueNames[0]}")`;
   }
-  
-  // For single call with multiple names, return just the first one
-  // Use buildEntitySelectorsForServices() instead for proper multi-entity support
+
+  // For single call with multiple names, return just the first one.
+  // Use buildEntitySelectorsForServices() instead for proper multi-entity support.
   return `type("PROCESS_GROUP_INSTANCE"),entityName.startsWith("${uniqueNames[0]}")`;
 }
 
 // Helper: build an ARRAY of entitySelectors — one per running service
 // Used when an event should be attached to ALL running services
 function buildEntitySelectorsForServices(serviceNames) {
-  if (!serviceNames || serviceNames.length === 0) return [];
-  
-  const metadata = getChildServiceMeta();
-  
-  // Map to Dynatrace names and deduplicate
-  const dtNames = serviceNames.map(name => {
-    const meta = metadata[name];
-    return meta?.baseServiceName || name.replace(/-[^-]*$/, '');
-  });
-  const uniqueNames = [...new Set(dtNames)];
-  
+  const uniqueNames = getUniqueDynatraceEntityNames(serviceNames);
   return uniqueNames.map(name => `type("PROCESS_GROUP_INSTANCE"),entityName.startsWith("${name}")`);
 }
 
-// Helper function to send Dynatrace Events
-// If properties.entitySelector is an array, sends one event per selector (for multi-service targeting)
-async function sendDynatraceEvent(eventType, properties, dtEnvironmentOverride = null, dtTokenOverride = null) {
-  const normalizeDtEnvironmentUrl = (raw) => {
-    const input = String(raw || '').trim();
-    if (!input) return '';
-    try {
-      const parsed = new URL(/^https?:\/\//i.test(input) ? input : `https://${input}`);
-      parsed.hostname = parsed.hostname.replace('.apps.', '.');
-      // In case an app URL is passed, strip UI path/query and keep tenant base URL only.
-      parsed.pathname = '';
-      parsed.search = '';
-      parsed.hash = '';
-      return `${parsed.protocol}//${parsed.host}`.replace(/\/+$/, '');
-    } catch {
-      return input.replace(/\/+$/, '').replace('.apps.', '.').replace(/\/ui\/apps(?:\/.*)?$/i, '');
-    }
-  };
-
-  const DT_ENVIRONMENT = dtEnvironmentOverride || dtCredentials.environmentUrl || process.env.DT_ENVIRONMENT || process.env.DYNATRACE_URL;
-  const DT_TOKEN = dtTokenOverride || process.env.DT_API_TOKEN || dtCredentials.apiToken || process.env.DYNATRACE_TOKEN || process.env.DT_PLATFORM_TOKEN;
-  
-  if (!DT_ENVIRONMENT || !DT_TOKEN) {
-    console.log('[Event API] No Dynatrace credentials configured, skipping event');
-    return { success: false, reason: 'no_credentials' };
+// Helper function to send Dynatrace Events.
+const sendDynatraceEvent = (eventType, properties, dtEnvironmentOverride = null, dtTokenOverride = null) => {
+  const target = properties.properties?.['feature.flag.targetService'];
+  if (process.env.BIZOBS_DEFAULT_POOLED_EXECUTION === 'true' && target && target !== 'all' && target !== 'default') {
+    const id = serviceTagSync?.getServiceId(target);
+    if (!id) return Promise.resolve({ success: false, reason: 'Target service not yet detected; wait for service discovery before injecting chaos.' });
+    properties = { ...properties, entitySelector: undefined, properties: { ...properties.properties,
+      'dt.smartscape.service': id, 'dt.smartscape_source.id': id, 'dt.smartscape_source.type': 'SERVICE',
+    } };
   }
-  
-  // If entitySelector is an array, send one event per entity (for multi-service targeting)
-  if (Array.isArray(properties.entitySelector)) {
-    const selectors = properties.entitySelector;
-    console.log(`[Event API] Multi-entity event: sending to ${selectors.length} entities`);
-    const results = [];
-    for (const selector of selectors) {
-      const singleProps = { ...properties, entitySelector: selector };
-      const result = await sendDynatraceEvent(eventType, singleProps, dtEnvironmentOverride, dtTokenOverride);
-      results.push(result);
-    }
-    const successCount = results.filter(r => r.success).length;
-    return { success: successCount > 0, totalSent: selectors.length, successCount, results };
-  }
-  
-  try {
-    // Use CUSTOM_DEPLOYMENT for feature flag changes to show in deployment timeline
-    const deploymentEventType = eventType === 'CUSTOM_CONFIGURATION' ? 'CUSTOM_DEPLOYMENT' : eventType;
-    
-    const eventTitle = properties.title || eventType;
-    const eventProps = properties.properties || {};
-    
-    // Build a human-readable description from the event properties
-    const descriptionParts = [eventTitle];
-    if (eventProps['feature.flag']) descriptionParts.push(`Flag: ${eventProps['feature.flag']}`);
-    if (eventProps['previous.value'] && eventProps['new.value']) descriptionParts.push(`Changed: ${eventProps['previous.value']} → ${eventProps['new.value']}`);
-    if (eventProps['feature.flag.targetService']) descriptionParts.push(`Service: ${eventProps['feature.flag.targetService']}`);
-    if (eventProps['feature.flag.changes']) descriptionParts.push(`Changes: ${eventProps['feature.flag.changes']}`);
-    if (eventProps['change.reason']) descriptionParts.push(`Reason: ${eventProps['change.reason']}`);
-    if (eventProps['triggered.by']) descriptionParts.push(`Triggered by: ${eventProps['triggered.by']}`);
-    if (eventProps['problem.id'] && eventProps['problem.id'] !== 'N/A') descriptionParts.push(`Problem: ${eventProps['problem.id']}`);
-    const autoDescription = descriptionParts.join(' | ');
-    
-    // For chaos injection events, keep them OPEN (no timeout) so they correlate with problems
-    // For other events (like remediation), use default 15-minute timeout
-    const isChaosInjection = eventProps['change.type'] === 'chaos-injection' || eventProps['change.type'] === 'configuration-change';
-    const shouldStayOpen = properties.keepOpen || isChaosInjection;
-    
-    const eventPayload = {
-      eventType: deploymentEventType,
-      title: eventTitle,
-      // Only set timeout for non-chaos events; chaos events stay OPEN until explicitly closed
-      ...(shouldStayOpen ? {} : { timeout: 15 }),
-      properties: {
-        'dt.event.description': eventProps['dt.event.description'] || autoDescription,
-        'deployment.name': eventProps['deployment.name'] || `Feature Flag: ${eventProps['feature.flag'] || 'unknown'}`,
-        'deployment.version': eventProps['deployment.version'] || new Date().toISOString(),
-        'deployment.project': eventProps['deployment.project'] || 'BizObs Feature Flags',
-        'deployment.source': eventProps['triggered.by'] || 'manual',
-        'dt.event.is_rootcause_relevant': 'true',
-        'dt.event.deployment.name': eventProps['deployment.name'] || `Feature Flag: ${eventProps['feature.flag'] || 'unknown'}`,
-        'dt.event.deployment.version': eventProps['deployment.version'] || new Date().toISOString(),
-        'dt.event.deployment.project': eventProps['deployment.project'] || 'BizObs Feature Flags',
-        ...eventProps
-      },
-      ...properties
-    };
-    
-    if (shouldStayOpen) {
-      console.log(`[Event API] Creating OPEN event (no timeout) for configuration change - will stay open until explicitly closed`);
-    }
-    
-    // Add entitySelector if provided — targets the event to a specific DT entity
-    if (properties.entitySelector) {
-      eventPayload.entitySelector = properties.entitySelector;
-      console.log(`[Event API] Targeting entity: ${properties.entitySelector}`);
-    }
-    
-    console.log(`[Event API] Sending ${eventPayload.eventType} event to Dynatrace (${eventPayload.title || 'untitled'})`);
-    
-    const ingestBaseUrl = normalizeDtEnvironmentUrl(DT_ENVIRONMENT);
-    const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-    let response;
-    let result = '';
-    let lastError = null;
-    const maxAttempts = 3;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        response = await fetch(`${ingestBaseUrl}/api/v2/events/ingest`, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Api-Token ${DT_TOKEN}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(eventPayload)
-        });
-
-        result = await response.text();
-        if (response.ok) {
-          return { success: true, status: response.status, body: result };
-        }
-
-        console.warn(`[Event API] Attempt ${attempt}/${maxAttempts} failed with HTTP ${response.status}. URL: ${ingestBaseUrl}/api/v2/events/ingest. Response: ${result.substring(0, 300)}`);
-
-        const shouldRetry = (response.status === 429 || response.status >= 500) && attempt < maxAttempts;
-        if (!shouldRetry) {
-          console.error('[Event API] Non-retriable error. Response:', response.status, result);
-          return { success: false, status: response.status, body: result, reason: `HTTP ${response.status}` };
-        }
-
-        await sleep(400 * attempt);
-      } catch (err) {
-        lastError = err;
-        console.warn(`[Event API] Attempt ${attempt}/${maxAttempts} network error: ${String(err?.message)}. URL: ${ingestBaseUrl}/api/v2/events/ingest`);
-        if (attempt === maxAttempts) break;
-        await sleep(400 * attempt);
-      }
-    }
-
-    if (lastError) {
-      return { success: false, error: lastError.message, reason: 'network_error' };
-    }
-    return { success: false, status: response?.status, body: result, reason: response ? `HTTP ${response.status}` : 'unknown' };
-  } catch (error) {
-    console.error('[Event API] Error sending event:', error);
-    return { success: false, error: error.message };
-  }
-}
+  return sendDynatraceEventLib(eventType, properties, dtEnvironmentOverride, dtTokenOverride, dtCredentials);
+};
 
 // startChildService is now in service-manager.js
 
@@ -885,6 +856,19 @@ app.use('/api/metrics', metricsRouter);
 app.use('/api/steps', stepsRouter);
 app.use('/api/flow', flowRouter);
 app.use('/api/service-proxy', serviceProxyRouter);
+// Register new journeys with the CEO agent as they are created.
+// Must be BEFORE the journeySimulationRouter so this fires first.
+app.use('/api/journey-simulation/simulate-journey', (req, res, next) => {
+  if (req.method === 'POST' && global.ceoAgent?.registerJourney) {
+    const body = req.body || {};
+    const company     = body.journey?.companyName || body.companyName || body.aiJourney?.companyName;
+    const journeyType = body.journey?.journeyType  || body.journeyType  || body.aiJourney?.journeyType;
+    const domain      = body.journey?.domain        || body.domain        || '';
+    if (company && journeyType) global.ceoAgent.registerJourney(company, journeyType, domain);
+  }
+  next();
+});
+
 app.use('/api/journey-simulation', journeySimulationRouter);
 app.use('/api/config', configRouter);
 app.use('/api/loadrunner', loadrunnerRouter);
@@ -903,6 +887,14 @@ app.use('/api/autonomous', autonomousRouter.default || autonomousRouter);
 app.use('/api/workflow-webhook', workflowWebhookRouter.default || workflowWebhookRouter);
 app.use('/api/mcp', mcpServerRouter);
 app.use('/api/provision-access', provisionAccessRouter);
+app.use('/api/admin', createDtAdminRouter({
+  dtCredentials,
+  saveDtCredentialsToFile,
+  clearDtCredentials: () => clearDtCredentialsFile(DT_CREDS_FILE, dtCredentials),
+  getMaskedToken,
+  normalizeDtEnvironmentUrl,
+}));
+app.use('/api/dt-proxy', createDtProxyRouter({ dtCredentials }));
 
 // 🚦 FEATURE FLAG API - Generic, scalable, future-proof
 // Default values for all feature flags
@@ -918,7 +910,7 @@ let globalFeatureFlags = { ...DEFAULT_FEATURE_FLAGS };
 
 // Per-service overrides — only services listed here get elevated/modified error rates
 // Structure: { "PaymentService": { errors_per_transaction: 0.8, ... }, ... }
-const CHAOS_STATE_FILE = path.join(__dirname, '.chaos-state.json');
+const CHAOS_STATE_FILE = runtimeStatePath(__dirname, '.chaos-state.json');
 const serviceFeatureFlags = {};
 
 // Load persisted chaos state on startup
@@ -941,6 +933,28 @@ try {
 // Expose serviceFeatureFlags globally so journey-simulation can check chaos state
 global.serviceFeatureFlags = serviceFeatureFlags;
 
+// CEO Agent status endpoint
+app.get('/api/agents/ceo/status', (_req, res) => {
+  if (!global.ceoAgent) {
+    return res.json({ ok: false, reason: 'CEO agent not compiled — run npm run build:agents' });
+  }
+  res.json({ ok: true, ...global.ceoAgent.getCeoStatus() });
+});
+
+// CEO Agent: manually trigger a cycle for a specific journey
+app.post('/api/agents/ceo/run', async (req, res) => {
+  if (!global.ceoAgent) return res.status(503).json({ ok: false, reason: 'CEO agent not available' });
+  const { company, journeyType, domain = '' } = req.body || {};
+  if (!company || !journeyType) return res.status(400).json({ ok: false, error: 'company and journeyType required' });
+  global.ceoAgent.registerJourney(company, journeyType, domain);
+  try {
+    const briefing = await global.ceoAgent.runJourneyCycle({ company, journeyType, domain, registeredAt: new Date().toISOString() });
+    res.json({ ok: true, briefing });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 function saveChaosState() {
   try {
     const state = {
@@ -962,6 +976,10 @@ app.get('/api/feature_flag', async (req, res) => {
   // Get currently running journeys and companies from active tests and services
   const { getChildServiceMeta } = await import('./services/service-manager.js');
   const metadata = getChildServiceMeta();
+  if (process.env.BIZOBS_SCHEDULER_URL) {
+    const { items } = await pooledInventory();
+    for (const item of items.filter(item => !item.dormant)) metadata[item.serviceName] = item;
+  }
   
   // Extract unique companies and journeys from active services
   const runningCompanies = new Set();
@@ -1027,12 +1045,34 @@ app.get('/api/feature_flag', async (req, res) => {
   // This allows chaos targeting by clean service name to work for all instances
   let effectiveFlags = { ...globalFeatureFlags };
   if (service || baseService) {
-    // Try compound name first (most specific), then base name (for chaos targeting)
+    const normalizeServiceKey = (value) => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+    // Try direct compound name first, then base name.
+    // If neither exists, map current service identity back to step/service aliases.
     let svcOverride = service ? serviceFeatureFlags[service] : null;
     if (!svcOverride && baseService) {
       svcOverride = serviceFeatureFlags[baseService];
-      if (svcOverride) {
-        // matched base service override log removed
+    }
+
+    if (!svcOverride) {
+      const candidates = [service, baseService].filter(Boolean);
+      const matchedMeta = candidates
+        .map((candidate) => {
+          if (metadata[candidate]) return metadata[candidate];
+          return Object.values(metadata).find((meta) => {
+            const candidateNorm = normalizeServiceKey(candidate);
+            return normalizeServiceKey(meta.baseServiceName) === candidateNorm
+              || normalizeServiceKey(meta.serviceKeyName) === candidateNorm
+              || normalizeServiceKey(meta.stepName) === candidateNorm;
+          });
+        })
+        .find(Boolean);
+
+      if (matchedMeta) {
+        svcOverride = serviceFeatureFlags[matchedMeta.stepName]
+          || serviceFeatureFlags[matchedMeta.serviceKeyName]
+          || serviceFeatureFlags[matchedMeta.baseServiceName]
+          || null;
       }
     }
     
@@ -1105,6 +1145,10 @@ app.post('/api/feature_flag', async (req, res) => {
       if (targetService) {
         // ═══ PER-SERVICE OVERRIDE ═══
         // Only the targeted service gets these flags; all others stay at defaults
+        const chaosTargetServiceId = typeof flags.chaosId === 'string' ? serviceTagSync?.getServiceId(targetService) : undefined;
+        if (typeof flags.chaosId === 'string' && !chaosTargetServiceId) {
+          return res.status(409).json({ success: false, error: 'Target service is not discovered yet; cannot correlate the chaos event safely.' });
+        }
         if (!serviceFeatureFlags[targetService]) {
           serviceFeatureFlags[targetService] = { ...DEFAULT_FEATURE_FLAGS };
         }
@@ -1120,6 +1164,11 @@ app.post('/api/feature_flag', async (req, res) => {
           });
           console.log(`🎯 [Feature Flags API] POST - ${targetService}.${key}: ${oldValue} → ${value}`);
         });
+        if (chaosTargetServiceId) serviceFeatureFlags[targetService].chaosTargetServiceId = chaosTargetServiceId;
+        if (typeof flags.chaosId === 'string' && typeof flags.chaosExpiresAt === 'string') {
+          const entityId = globalThis.resolveLogicalServiceId?.(targetService);
+          if (entityId) serviceFeatureFlags[targetService].chaosTargetServiceId = entityId;
+        }
         
         // Send Dynatrace custom event for per-service flag change — targeted to the DT entity
         const chaosChangeSummary = changes.map(c => `${c.flag} changed from ${c.previous_value} to ${c.new_value}`).join('; ');
@@ -1620,6 +1669,7 @@ app.post('/api/admin/reset-ports', async (req, res) => {
     }
     
     // Step 4: Stop all child services and free ports
+    await stopJourneyLoads();
     await stopAllServices();
     
     // Step 5: Force kill any remaining orphaned processes
@@ -1640,7 +1690,8 @@ app.post('/api/admin/reset-ports', async (req, res) => {
 app.post('/api/admin/reset-and-restart', async (req, res) => {
   try {
     // Stop all services and free ports
-    stopAllServices();
+    await stopJourneyLoads();
+    await stopAllServices();
     console.log('🔄 All dynamic services stopped and ports freed.');
     
     // Wait a moment for cleanup to complete
@@ -1661,6 +1712,10 @@ app.post('/api/admin/reset-and-restart', async (req, res) => {
 // --- Admin endpoint to ensure a specific service is running (used by chained child services) ---
 app.post('/api/admin/ensure-service', async (req, res) => {
   try {
+    if (process.env.BIZOBS_SCHEDULER_URL) {
+      const action = await pooledServiceAction('start', { serviceName: req.body.serviceName, companyName: req.body.context?.companyName });
+      return res.status(action.status).json(action.body);
+    }
     const { stepName, serviceName, context } = req.body || {};
     if (!stepName && !serviceName) {
       return res.status(400).json({ ok: false, error: 'stepName or serviceName required' });
@@ -1672,9 +1727,34 @@ app.post('/api/admin/ensure-service', async (req, res) => {
   }
 });
 
+async function pooledInventory() {
+  const token = process.env.SCHEDULER_AUTH_TOKEN_FILE ? readFileSync(process.env.SCHEDULER_AUTH_TOKEN_FILE, 'utf8').trim() : process.env.SCHEDULER_AUTH_TOKEN;
+  if (!token) throw new Error('Scheduler authentication missing');
+  const response = await fetch(new URL('/v1/inventory', process.env.BIZOBS_SCHEDULER_URL), {
+    headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error('Pooled inventory unavailable');
+  return response.json();
+}
+
+async function pooledServiceAction(action, body) {
+  const token = process.env.SCHEDULER_AUTH_TOKEN_FILE ? readFileSync(process.env.SCHEDULER_AUTH_TOKEN_FILE, 'utf8').trim() : process.env.SCHEDULER_AUTH_TOKEN;
+  if (!token) throw new Error('Scheduler authentication missing');
+  const response = await fetch(new URL(`/v1/services/${action}`, process.env.BIZOBS_SCHEDULER_URL), {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
 // --- Admin endpoint to list running dynamic services (simple format) ---
-app.get('/api/admin/services', (req, res) => {
+app.get('/api/admin/services', async (req, res) => {
   try {
+    if (process.env.BIZOBS_SCHEDULER_URL) {
+      const { items } = await pooledInventory();
+      return res.json({ ok: true, logicalServices: true, services: items.filter(item => item.running).map(item => ({
+        service: item.serviceName, pid: null, logicalService: true, executionBackend: item.executionBackend })) });
+    }
     const running = getChildServices();
     const items = Object.entries(running).map(([name, proc]) => ({
       service: name,
@@ -1687,8 +1767,27 @@ app.get('/api/admin/services', (req, res) => {
 });
 
 // --- Admin endpoint to get detailed service status including startup information ---
-app.get('/api/admin/services/status', (req, res) => {
+app.get('/api/admin/services/status', async (req, res) => {
   try {
+    if (process.env.BIZOBS_SCHEDULER_URL) {
+      const { items, pools } = await pooledInventory();
+      const services = items.map(item => ({ ...item,
+        uptime: Math.max(0, Math.floor((Date.now() - new Date(item.startTime).getTime()) / 1000)),
+        companyContext: { companyName: item.companyName, domain: item.domain, industryType: item.industryType } }));
+      return res.json({ ok: true, timestamp: new Date().toISOString(), services, totalServices: services.length,
+        runningServices: services.filter(item => item.running).length, logicalServices: true, pools,
+        serverUptime: Math.floor(process.uptime()), serverPid: process.pid });
+    }
+    const now = Date.now();
+    const forceFresh = String(req.query?.fresh || '') === '1';
+    if (!forceFresh && servicesStatusCache.payload && servicesStatusCache.expiresAt > now) {
+      return res.json({
+        ...servicesStatusCache.payload,
+        cached: true,
+        cacheAgeMs: Math.max(0, SERVICES_STATUS_CACHE_TTL_MS - (servicesStatusCache.expiresAt - now)),
+      });
+    }
+
     const running = getChildServices();
     const metadata = getChildServiceMeta();
     const detailedServices = Object.entries(running).map(([name, proc]) => {
@@ -1703,7 +1802,15 @@ app.get('/api/admin/services/status', (req, res) => {
         startTime: startTime,
         uptime: startTime ? Math.floor((Date.now() - new Date(startTime).getTime()) / 1000) : 0,
         port: port,
+        journeyType: meta.journeyType || null,
+        journeyDetail: meta.journeyDetail || meta.journeyType || null,
+        baseServiceName: meta.baseServiceName || meta.stepName || name,
+        companyName: meta.companyName || 'unknown',
+        domain: meta.domain || 'unknown',
+        industryType: meta.industryType || 'unknown',
         stepName: meta.stepName || meta.baseServiceName || name,  // Include step name for display
+        // Distinguishes manual (node) vs agentic (python-langgraph) execution engines.
+        runtime: meta.runtime || 'node',
         companyContext: {
           companyName: meta.companyName || 'unknown',
           domain: meta.domain || 'unknown',
@@ -1712,15 +1819,22 @@ app.get('/api/admin/services/status', (req, res) => {
       };
     });
     
-    res.json({ 
-      ok: true, 
+    const payload = {
+      ok: true,
       timestamp: new Date().toISOString(),
       totalServices: detailedServices.length,
       runningServices: detailedServices.filter(s => s.status === 'running').length,
       services: detailedServices,
       serverUptime: Math.floor(process.uptime()),
       serverPid: process.pid
-    });
+    };
+
+    servicesStatusCache = {
+      expiresAt: Date.now() + SERVICES_STATUS_CACHE_TTL_MS,
+      payload,
+    };
+
+    res.json(payload);
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
@@ -1729,16 +1843,156 @@ app.get('/api/admin/services/status', (req, res) => {
 // --- NEW: Enhanced service status grouped by company with detailed metrics ---
 app.get('/api/admin/services/by-company', async (req, res) => {
   try {
+    if (process.env.BIZOBS_SCHEDULER_URL) {
+      const { items, pools } = await pooledInventory();
+      return res.json({ ok: true, timestamp: new Date().toISOString(), ...groupPooledInventory(items.filter(item => !item.dormant)), pools });
+    }
+    const now = Date.now();
+    const forceFresh = String(req.query?.fresh || '') === '1';
+    if (!forceFresh && byCompanyCache.payload && byCompanyCache.expiresAt > now) {
+      return res.json({
+        ...byCompanyCache.payload,
+        cached: true,
+        cacheAgeMs: Math.max(0, BY_COMPANY_CACHE_TTL_MS - (byCompanyCache.expiresAt - now)),
+      });
+    }
     const { getServicesGroupedByCompany } = await import('./services/service-manager.js');
     const groupedServices = await getServicesGroupedByCompany();
-    
-    res.json({
+    const payload = {
       ok: true,
       timestamp: new Date().toISOString(),
-      ...groupedServices
-    });
+      ...groupedServices,
+    };
+    byCompanyCache = { expiresAt: Date.now() + BY_COMPANY_CACHE_TTL_MS, payload };
+    res.json(payload);
   } catch (e) {
     console.error('[API] Error fetching grouped services:', e);
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/admin/services/traffic', (req, res) => {
+  try {
+    const serviceName = String(req.body?.serviceName || '').trim();
+    if (!serviceName) {
+      return res.status(400).json({ ok: false, error: 'serviceName required' });
+    }
+
+    const responseTime = Number(req.body?.responseTime);
+    const isError = Boolean(req.body?.isError);
+    recordServiceRequest(serviceName, Number.isFinite(responseTime) ? responseTime : null, isError);
+
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.get('/api/admin/services/inventory', async (req, res) => {
+  try {
+    const now = Date.now();
+    const forceFresh = String(req.query?.fresh || '') === '1';
+    const scope = String(req.query?.scope || 'all').toLowerCase();
+    const page = Math.max(1, parseInt(String(req.query?.page || '1'), 10) || 1);
+    const pageSize = Math.min(200, Math.max(10, parseInt(String(req.query?.pageSize || '100'), 10) || 100));
+    if (process.env.BIZOBS_SCHEDULER_URL) {
+      const { items: all, pools } = await pooledInventory();
+      const flat = all.filter(item => scope === 'active' || scope === 'running' ? !item.dormant : scope === 'dormant' ? item.dormant : true);
+      const start = (page - 1) * pageSize;
+      return res.json({ ok: true, timestamp: new Date().toISOString(), scope, page, pageSize,
+        totalItems: flat.length, activeCount: all.filter(item => !item.dormant).length, dormantCount: all.filter(item => item.dormant).length,
+        items: flat.slice(start, start + pageSize), hasMore: start + pageSize < flat.length, cached: false, logicalServices: true, pools });
+    }
+    const cacheKey = `${scope}`;
+
+    if (!forceFresh && inventoryCache[cacheKey] && inventoryCache[cacheKey].expiresAt > now) {
+      const cached = inventoryCache[cacheKey].payload;
+      const start = (page - 1) * pageSize;
+      const items = cached.items.slice(start, start + pageSize);
+      return res.json({
+        ...cached,
+        items,
+        page,
+        pageSize,
+        hasMore: start + pageSize < cached.items.length,
+        cached: true,
+        cacheAgeMs: Math.max(0, INVENTORY_CACHE_TTL_MS - (inventoryCache[cacheKey].expiresAt - now)),
+      });
+    }
+
+    const { getChildServices, getChildServiceMeta, getDormantServices } = await import('./services/service-manager.js');
+    const services = getChildServices();
+    const metadata = getChildServiceMeta();
+    const dormant = getDormantServices();
+
+    const toInventoryRow = (serviceName, meta, proc, status, dormantEntry = false) => ({
+      serviceName,
+      service: serviceName,
+      pid: proc?.pid || meta?.pid || null,
+      port: meta?.port || meta?.previousPort || null,
+      companyName: meta?.companyName || 'Unknown',
+      domain: meta?.domain || 'unknown',
+      industryType: meta?.industryType || 'unknown',
+      journeyType: meta?.journeyType || null,
+      journeyDetail: meta?.journeyDetail || meta?.journeyType || null,
+      stepName: meta?.stepName || meta?.baseServiceName || serviceName,
+      baseServiceName: meta?.baseServiceName || meta?.stepName || serviceName,
+      // Distinguishes manual (node) vs agentic (python-langgraph) execution engines.
+      runtime: meta?.runtime || 'node',
+      createdByUserEmail: meta?.createdByUserEmail || null,
+      createdByUserName: meta?.createdByUserName || null,
+      startTime: meta?.startTime || null,
+      status,
+      running: status === 'running',
+      dormant: dormantEntry,
+      source: dormantEntry ? 'dormant' : 'active',
+    });
+
+    const activeRows = Object.entries(services).map(([serviceName, proc]) => {
+      const meta = metadata[serviceName] || {};
+      const isAlive = Boolean(proc && !proc.killed && proc.exitCode === null);
+      return toInventoryRow(serviceName, meta, proc, isAlive ? 'running' : 'stopped', false);
+    });
+
+    const dormantRows = Object.entries(dormant).map(([serviceName, meta]) => toInventoryRow(serviceName, meta, null, 'dormant', true));
+
+    const seen = new Set();
+    const flat = [...activeRows, ...dormantRows].filter((item) => {
+      const key = [item.companyName, item.journeyType || item.journeyDetail || 'Unknown', item.baseServiceName || item.serviceName, item.stepName, item.status].join('::');
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).sort((left, right) => {
+      const companyOrder = String(left.companyName || '').localeCompare(String(right.companyName || ''));
+      if (companyOrder !== 0) return companyOrder;
+      const journeyOrder = String(left.journeyType || left.journeyDetail || '').localeCompare(String(right.journeyType || right.journeyDetail || ''));
+      if (journeyOrder !== 0) return journeyOrder;
+      return String(left.stepName || left.serviceName || '').localeCompare(String(right.stepName || right.serviceName || ''));
+    });
+
+    const payload = {
+      ok: true,
+      timestamp: new Date().toISOString(),
+      scope,
+      totalItems: flat.length,
+      activeCount: activeRows.length,
+      dormantCount: dormantRows.length,
+      items: flat,
+    };
+
+    inventoryCache[cacheKey] = { expiresAt: Date.now() + INVENTORY_CACHE_TTL_MS, payload };
+    const start = (page - 1) * pageSize;
+    const items = flat.slice(start, start + pageSize);
+    res.json({
+      ...payload,
+      items,
+      page,
+      pageSize,
+      hasMore: start + pageSize < flat.length,
+      cached: false,
+    });
+  } catch (e) {
+    console.error('[API] Error fetching service inventory:', e);
     res.status(500).json({ ok: false, error: e.message });
   }
 });
@@ -1756,12 +2010,20 @@ const loadTests = {};
 app.post('/api/admin/stop-all-and-clear', async (req, res) => {
   try {
     console.log('🛑 [Admin] Stopping all services and load runners...');
-    
+
+    // Block any concurrent/in-flight service-start requests (e.g. a crash-recovery
+    // revival that fired moments before this call) from spawning new services while
+    // we're in the middle of clearing everything. Without this, a request already
+    // past this check keeps running after our cleanup and can leave lingering
+    // services, plus silently re-arm the auto-load watcher we're about to stop.
+    global.stoppingEverything = true;
+
     // Stop the auto-load watcher completely
     stopAutoLoadWatcher();
     
     // Stop all auto-load generators
     stopAllAutoLoads();
+    await stopJourneyLoads();
     
     // Stop all LoadRunner tests
     const loadRunnerManager = (await import('./scripts/continuous-loadrunner.js')).default;
@@ -1788,7 +2050,11 @@ app.post('/api/admin/stop-all-and-clear', async (req, res) => {
     }
     
     console.log('✅ [Admin] All services and load runners stopped');
-    
+
+    // Keep the guard up briefly to absorb any request that was already past the
+    // guard check before we set it, then release so new journeys can start normally.
+    setTimeout(() => { global.stoppingEverything = false; }, 5000);
+
     res.json({
       ok: true,
       message: 'All services and load runners stopped and cleared',
@@ -1798,6 +2064,7 @@ app.post('/api/admin/stop-all-and-clear', async (req, res) => {
       timestamp: new Date().toISOString()
     });
   } catch (e) {
+    global.stoppingEverything = false;
     console.error('[Admin] Error stopping all:', e);
     res.status(500).json({ ok: false, error: e.message });
   }
@@ -1809,6 +2076,10 @@ app.post('/api/admin/services/stop', async (req, res) => {
     const { serviceName } = req.body;
     if (!serviceName) {
       return res.status(400).json({ ok: false, error: 'serviceName required' });
+    }
+    if (process.env.BIZOBS_SCHEDULER_URL) {
+      const action = await pooledServiceAction('stop', { serviceName });
+      return res.status(action.status).json(action.body);
     }
     
     const { stopService, getChildServices } = await import('./services/service-manager.js');
@@ -1828,15 +2099,21 @@ app.post('/api/admin/services/stop', async (req, res) => {
 // Stop all services by company
 app.post('/api/admin/services/stop-by-company', async (req, res) => {
   try {
-    const { companyName, journeyType, allowRestart } = req.body;
+    const { companyName, journeyType, runtime, allowRestart } = req.body;
     if (!companyName) {
       return res.status(400).json({ ok: false, error: 'companyName required' });
     }
 
     const normalizedJourneyType = String(journeyType || '').trim().toLowerCase();
     const stopExactJourneyOnly = normalizedJourneyType.length > 0;
+    // Optional: scope the stop to a specific execution engine (node/manual vs
+    // python-langgraph/agentic) so replacing one engine's journey doesn't tear down
+    // another engine's journey running under the same company + journey type.
+    const normalizedRuntime = String(runtime || '').trim().toLowerCase();
+    const stopExactRuntimeOnly = normalizedRuntime.length > 0;
+    await stopJourneyLoads({ companyName, journeyType, runtime: normalizedRuntime });
 
-    console.log(`🛑 [Admin] STOP ${stopExactJourneyOnly ? 'BY COMPANY+JOURNEY' : 'BY COMPANY'}: ${companyName}${stopExactJourneyOnly ? ` / ${journeyType}` : ''}`);
+    console.log(`🛑 [Admin] STOP ${stopExactJourneyOnly ? 'BY COMPANY+JOURNEY' : 'BY COMPANY'}: ${companyName}${stopExactJourneyOnly ? ` / ${journeyType}` : ''}${stopExactRuntimeOnly ? ` (runtime: ${runtime})` : ''}`);
 
     // For whole-company stops, block recreation briefly while teardown completes.
     if (!stopExactJourneyOnly) {
@@ -1874,7 +2151,8 @@ app.post('/api/admin/services/stop-by-company', async (req, res) => {
       const meta = metadata[serviceName] || {};
       const sameCompany = meta.companyName === companyName;
       const sameJourney = !stopExactJourneyOnly || String(meta.journeyType || meta.journeyDetail || '').trim().toLowerCase() === normalizedJourneyType;
-      if (sameCompany && sameJourney) {
+      const sameRuntime = !stopExactRuntimeOnly || String(meta.runtime || 'node').trim().toLowerCase() === normalizedRuntime;
+      if (sameCompany && sameJourney && sameRuntime) {
         await stopService(serviceName);
         stoppedServices.push(serviceName);
       }
@@ -1942,6 +2220,7 @@ app.post('/api/admin/services/stop-by-industry', async (req, res) => {
 app.post('/api/admin/services/stop-everything', async (req, res) => {
   try {
     console.log('🛑 [Admin] STOP EVERYTHING: Stopping all load generators and services...');
+    await stopJourneyLoads();
     
     // Stop the auto-load watcher completely (prevents new companies from being auto-loaded)
     stopAutoLoadWatcher();
@@ -2310,310 +2589,22 @@ app.get('/api/test', (req, res) => {
 });
 
 // Health check with service status
-// ============================================
-// Dynatrace Credentials Management (UI-based)
-// ============================================
 
-// Save Dynatrace credentials from UI
-app.post('/api/admin/dt-credentials', async (req, res) => {
-  try {
-    const { environmentUrl, apiToken } = req.body;
-    
-    if (!environmentUrl) {
-      return res.status(400).json({
-        ok: false,
-        error: 'environmentUrl is required'
-      });
-    }
-    
-    // If no token provided and no existing token, require it
-    if (!apiToken && !dtCredentials.apiToken) {
-      return res.status(400).json({
-        ok: false,
-        error: 'apiToken is required (no existing token on server)'
-      });
-    }
-    
-    // Validate URL format
-    if (!environmentUrl.startsWith('https://') && !environmentUrl.startsWith('http://')) {
-      return res.status(400).json({
-        ok: false,
-        error: 'Environment URL must start with https:// or http://'
-      });
-    }
-    
-    // Clean up URL (remove trailing slash)
-    const cleanUrl = environmentUrl.replace(/\/+$/, '');
-    
-    dtCredentials.environmentUrl = cleanUrl;
-    if (apiToken) {
-      dtCredentials.apiToken = apiToken;
-    }
-    dtCredentials.configuredAt = new Date().toISOString();
-    dtCredentials.configuredBy = 'ui';
-    
-    const tokenForPreview = apiToken || dtCredentials.apiToken;
-    console.log(`[DT Credentials] Configured via UI: ${cleanUrl}`);
-    
-    // Persist to file
-    await saveDtCredentialsToFile();
-    
-    res.json({
-      ok: true,
-      environmentUrl: cleanUrl,
-      tokenPreview: tokenForPreview.substring(0, 6) + '...' + tokenForPreview.slice(-4),
-      configuredAt: dtCredentials.configuredAt
-    });
-  } catch (error) {
-    console.error('[DT Credentials] Error:', error);
-    res.status(500).json({ ok: false, error: error.message });
-  }
-});
-
-// Get credential status (never expose the actual token)
-app.get('/api/admin/dt-credentials/status', (req, res) => {
-  const hasEnv = !!dtCredentials.environmentUrl;
-  const hasToken = !!dtCredentials.apiToken;
-  
-  res.json({
-    ok: true,
-    configured: hasEnv && hasToken,
-    environmentUrl: dtCredentials.environmentUrl || null,
-    tokenConfigured: hasToken,
-    tokenPreview: hasToken ? dtCredentials.apiToken.substring(0, 6) + '...' + dtCredentials.apiToken.slice(-4) : null,
-    configuredAt: dtCredentials.configuredAt,
-    configuredBy: dtCredentials.configuredBy,
-    source: dtCredentials.configuredBy === 'env' ? 'Environment Variables' : 
-            dtCredentials.configuredBy === 'ui' ? 'UI Settings' : 'Not Configured'
-  });
-});
-
-// Test Dynatrace connection by sending a test event
-app.post('/api/admin/dt-credentials/test', async (req, res) => {
-  try {
-    const envUrl = dtCredentials.environmentUrl;
-    const token = dtCredentials.apiToken;
-    const normalizeDtEnvironmentUrl = (raw) => {
-      const input = String(raw || '').trim();
-      if (!input) return '';
-      try {
-        const parsed = new URL(/^https?:\/\//i.test(input) ? input : `https://${input}`);
-        parsed.hostname = parsed.hostname.replace('.apps.', '.');
-        parsed.pathname = '';
-        parsed.search = '';
-        parsed.hash = '';
-        return `${parsed.protocol}//${parsed.host}`.replace(/\/+$/, '');
-      } catch {
-        return input.replace(/\/+$/, '').replace('.apps.', '.').replace(/\/ui\/apps(?:\/.*)?$/i, '');
-      }
-    };
-    
-    if (!envUrl || !token) {
-      return res.json({
-        ok: false,
-        error: 'Credentials not configured. Please save your Environment URL and API Token first.'
-      });
-    }
-    
-    // Send a test event
-    const testPayload = {
-      eventType: 'CUSTOM_INFO',
-      title: 'BizObs Generator Connection Test',
-      timeout: 5,
-      properties: {
-        'source': 'BizObs Generator',
-        'test.type': 'connection_verification',
-        'timestamp': new Date().toISOString()
-      }
-    };
-    
-    const ingestBaseUrl = normalizeDtEnvironmentUrl(envUrl);
-    const response = await fetch(`${ingestBaseUrl}/api/v2/events/ingest`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Api-Token ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(testPayload)
-    });
-    
-    const body = await response.text();
-    
-    if (response.ok) {
-      res.json({
-        ok: true,
-        message: 'Connection successful! Test event sent to Dynatrace.',
-        status: response.status,
-        response: body
-      });
-    } else {
-      res.json({
-        ok: false,
-        error: `Dynatrace returned ${response.status}: ${body}`,
-        status: response.status
-      });
-    }
-  } catch (error) {
-    console.error('[DT Test] Connection test error:', error);
-    res.json({
-      ok: false,
-      error: `Connection failed: ${error.message}`
-    });
-  }
-});
-
-// Clear credentials
-app.delete('/api/admin/dt-credentials', async (req, res) => {
-  dtCredentials.environmentUrl = null;
-  dtCredentials.apiToken = null;
-  dtCredentials.configuredAt = null;
-  dtCredentials.configuredBy = 'none';
-  // Remove persisted file
-  try { await fs.unlink(DT_CREDS_FILE); } catch (e) { /* ignore if not exists */ }
-  console.log('[DT Credentials] Cleared via UI');
-  res.json({ ok: true, message: 'Credentials cleared' });
-});
-
-// ============================================
-// Dynatrace API Proxy — agents use these to query DT
-// using the UI-configured credentials
-// ============================================
-
-// Helper: make authenticated DT API request using stored credentials
-async function dtProxyFetch(apiPath, params = {}) {
-  const envUrl = dtCredentials.environmentUrl || process.env.DT_ENVIRONMENT || process.env.DYNATRACE_URL;
-  const token = dtCredentials.apiToken || process.env.DT_PLATFORM_TOKEN || process.env.DYNATRACE_TOKEN || process.env.DT_API_TOKEN;
-  
-  if (!envUrl || !token) {
-    return { error: 'Dynatrace credentials not configured. Use the Settings gear icon to set them.', configured: false };
-  }
-  
-  const url = new URL(apiPath, envUrl);
-  for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
-  }
-  
-  const res = await fetch(url.toString(), {
-    headers: { 'Authorization': `Api-Token ${token}`, 'Accept': 'application/json' },
-    signal: AbortSignal.timeout(30000)
-  });
-  
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`DT API ${res.status}: ${text.substring(0, 300)}`);
-  }
-  
-  return await res.json();
-}
-
-// GET /api/dt-proxy/problems — fetch active problems from Dynatrace
-app.get('/api/dt-proxy/problems', async (req, res) => {
-  try {
-    const timeframe = req.query.from || 'now-2h';
-    const status = req.query.status || undefined;
-    const params = { from: timeframe, pageSize: '50' };
-    if (status) params.problemSelector = `status("${status}")`;
-    
-    const data = await dtProxyFetch('/api/v2/problems', params);
-    if (data.error) return res.json({ ok: false, problems: [], ...data });
-    
-    res.json({ ok: true, problems: data.problems || [], totalCount: data.totalCount || 0 });
-  } catch (err) {
-    console.error('[DT Proxy] Problems fetch failed:', err.message);
-    res.json({ ok: false, problems: [], error: err.message });
-  }
-});
-
-// GET /api/dt-proxy/problems/:id — fetch specific problem details
-app.get('/api/dt-proxy/problems/:problemId', async (req, res) => {
-  try {
-    const data = await dtProxyFetch(`/api/v2/problems/${req.params.problemId}`);
-    if (data.error) return res.json({ ok: false, ...data });
-    
-    res.json({ ok: true, problem: data });
-  } catch (err) {
-    console.error('[DT Proxy] Problem details fetch failed:', err.message);
-    res.json({ ok: false, error: err.message });
-  }
-});
-
-// GET /api/dt-proxy/events — fetch recent events from Dynatrace
-app.get('/api/dt-proxy/events', async (req, res) => {
-  try {
-    const timeframe = req.query.from || 'now-2h';
-    const eventType = req.query.eventType || undefined;
-    const params = { from: timeframe, pageSize: '50' };
-    if (eventType) params.eventSelector = `eventType("${eventType}")`;
-    
-    const data = await dtProxyFetch('/api/v2/events', params);
-    if (data.error) return res.json({ ok: false, events: [], ...data });
-    
-    res.json({ ok: true, events: data.events || [], totalCount: data.totalCount || 0 });
-  } catch (err) {
-    console.error('[DT Proxy] Events fetch failed:', err.message);
-    res.json({ ok: false, events: [], error: err.message });
-  }
-});
-
-// GET /api/dt-proxy/metrics — query Dynatrace metrics
-app.get('/api/dt-proxy/metrics', async (req, res) => {
-  try {
-    const { metricSelector, entitySelector, from } = req.query;
-    if (!metricSelector) return res.status(400).json({ ok: false, error: 'metricSelector required' });
-    
-    const params = { metricSelector, from: from || 'now-30m', resolution: 'Inf' };
-    if (entitySelector) params.entitySelector = entitySelector;
-    
-    const data = await dtProxyFetch('/api/v2/metrics/query', params);
-    if (data.error) return res.json({ ok: false, ...data });
-    
-    res.json({ ok: true, result: data.result || [] });
-  } catch (err) {
-    console.error('[DT Proxy] Metrics fetch failed:', err.message);
-    res.json({ ok: false, error: err.message });
-  }
-});
-
-// GET /api/dt-proxy/entities — query Dynatrace entities/topology
-app.get('/api/dt-proxy/entities', async (req, res) => {
-  try {
-    const { entitySelector, fields } = req.query;
-    if (!entitySelector) return res.status(400).json({ ok: false, error: 'entitySelector required' });
-    
-    const params = { entitySelector, fields: fields || 'properties', pageSize: '50' };
-    
-    const data = await dtProxyFetch('/api/v2/entities', params);
-    if (data.error) return res.json({ ok: false, ...data });
-    
-    res.json({ ok: true, entities: data.entities || [], totalCount: data.totalCount || 0 });
-  } catch (err) {
-    console.error('[DT Proxy] Entities fetch failed:', err.message);
-    res.json({ ok: false, error: err.message });
-  }
-});
-
-// GET /api/dt-proxy/logs — search Dynatrace logs
-app.get('/api/dt-proxy/logs', async (req, res) => {
-  try {
-    const { query, from, limit } = req.query;
-    const params = {
-      query: query || 'status="ERROR"',
-      from: from || 'now-1h',
-      limit: limit || '50',
-      sort: '-timestamp'
-    };
-    
-    const data = await dtProxyFetch('/api/v2/logs/search', params);
-    if (data.error) return res.json({ ok: false, ...data });
-    
-    res.json({ ok: true, results: data.results || [] });
-  } catch (err) {
-    console.error('[DT Proxy] Logs fetch failed:', err.message);
-    res.json({ ok: false, results: [], error: err.message });
-  }
+app.get('/api/service-tags/status', (req, res) => {
+  res.json(serviceTagSync?.status() || { enabled: false });
 });
 
 app.get('/api/health', (req, res) => {
+  const now = Date.now();
+  const forceFresh = String(req.query?.fresh || '') === '1';
+  if (!forceFresh && healthResponseCache.payload && healthResponseCache.expiresAt > now) {
+    return res.json({
+      ...healthResponseCache.payload,
+      cached: true,
+      cacheAgeMs: Math.max(0, HEALTH_RESPONSE_CACHE_TTL_MS - (healthResponseCache.expiresAt - now)),
+    });
+  }
+
   const runningServices = getChildServices();
   const metadata = getChildServiceMeta();
   const serviceStatuses = Object.keys(runningServices).map(serviceName => {
@@ -2630,6 +2621,10 @@ app.get('/api/health', (req, res) => {
       journeyDetail: meta.journeyDetail || null,
       stepName: meta.stepName || null,
       baseServiceName: meta.baseServiceName || null,
+      // Distinguishes manual (node) vs agentic (python-langgraph) execution engines so
+      // callers can avoid treating same company+journeyType runs under different engines
+      // as duplicates/conflicts (they run as fully separate services/ports).
+      runtime: meta.runtime || 'node',
       createdByUserEmail: meta.createdByUserEmail || null,
       createdByUserName: meta.createdByUserName || null,
       startTime: meta.startTime || null,
@@ -2653,7 +2648,7 @@ app.get('/api/health', (req, res) => {
       services: group.map((item) => item.service),
     }));
 
-  res.json({
+  const payload = {
     status: 'ok',
     timestamp: new Date().toISOString(),
     backendVersion: BACKEND_VERSION,
@@ -2664,10 +2659,18 @@ app.get('/api/health', (req, res) => {
     },
     childServices: serviceStatuses,
     duplicateServices
-  });
+  };
+
+  healthResponseCache = {
+    expiresAt: Date.now() + HEALTH_RESPONSE_CACHE_TTL_MS,
+    payload,
+  };
+
+  res.json(payload);
 });
 
 app.get('/api/ready', (req, res) => {
+  const autoLoadDisabled = String(process.env.BIZOBS_DISABLE_AUTO_LOAD || '').toLowerCase() === 'true';
   const requiredChecks = [
     {
       name: 'serverListening',
@@ -2698,8 +2701,10 @@ app.get('/api/ready', (req, res) => {
     },
     {
       name: 'autoLoadWatcher',
-      ready: startupState.autoLoadWatcherStarted,
-      detail: startupState.autoLoadWatcherStarted ? 'Auto-load watcher started' : 'Auto-load watcher not started yet'
+      ready: autoLoadDisabled || startupState.autoLoadWatcherStarted,
+      detail: autoLoadDisabled
+        ? 'Auto-load watcher disabled by configuration'
+        : startupState.autoLoadWatcherStarted ? 'Auto-load watcher started' : 'Auto-load watcher not started yet'
     }
   ];
 
@@ -2860,6 +2865,7 @@ app.post('/api/remediation/feature-flag', async (req, res) => {
         'deployment.project': 'BizObs Feature Flags',
         'deployment.version': `remediation-${Date.now()}`,
         'feature.flag': flag,
+        ...(targetService ? { 'feature.flag.targetService': targetService } : {}),
         'previous.value': String(previousValue),
         'new.value': String(value),
         'change.reason': reason || 'Not specified',
@@ -4370,7 +4376,7 @@ app.post('/api/admin/new-customer-journey', (req, res) => {
 });
 
 // Configuration Persistence Endpoints
-const configDir = path.join(__dirname, 'saved-configs');
+const configDir = runtimeStatePath(__dirname, 'saved-configs');
 
 // Ensure config directory exists
 async function ensureConfigDir() {
@@ -4969,8 +4975,11 @@ app.use((err, req, res, next) => {
   await promptForCredentials();
   startupState.credentialsResolved = true;
 
+  await ensureLangGraphServiceRunning();
+
   // Start the server and initialize child services
   server.listen(PORT, () => {
+    serviceTagSync?.start();
     console.log(`🚀 Business Observability Server running on port ${PORT}`);
     console.log(`📊 Health check: http://localhost:${PORT}/api/health`);
 
@@ -5115,14 +5124,27 @@ app.use((err, req, res, next) => {
   
   // --- Start Auto-Load Watcher ---
   // Monitors running services and auto-generates 30-60 journeys/min per company
-  startAutoLoadWatcher();
-  startupState.autoLoadWatcherStarted = true;
-  
+  const disableAutoLoad = String(process.env.BIZOBS_DISABLE_AUTO_LOAD || '').toLowerCase() === 'true';
+  if (!disableAutoLoad) {
+    startAutoLoadWatcher();
+    startupState.autoLoadWatcherStarted = true;
+  } else {
+    console.log('[Startup] Auto-load watcher disabled by BIZOBS_DISABLE_AUTO_LOAD=true');
+  }
+
   // Make startAutoLoadWatcher available globally so journey routes can restart it after a stop
   global.startAutoLoadWatcher = startAutoLoadWatcher;
 
+  if (String(process.env.BIZOBS_DISABLE_DURABLE_LOAD_RESTORE || '').toLowerCase() !== 'true') {
+    setTimeout(() => {
+      restoreJourneyLoads(PORT).catch(error => console.error('[startup-restore]', error.message));
+    }, 1000);
+  } else {
+    console.log('[startup-restore] Durable load recovery explicitly disabled');
+  }
+
   // --- Auto-start Dynatrace MCP Server if environment is configured ---
-  if (dtCredentials.environmentUrl) {
+  if (dtCredentials.environmentUrl && String(process.env.BIZOBS_DISABLE_MCP_AUTO_START || '').toLowerCase() !== 'true') {
     // Normalize URL to .apps. format required by MCP server
     let mcpEnvUrl = dtCredentials.environmentUrl;
     mcpEnvUrl = mcpEnvUrl.replace(/\/+$/, '');
@@ -5146,8 +5168,10 @@ app.use((err, req, res, next) => {
       .catch(err => {
         console.warn('[MCP] ⚠️  Auto-start failed:', err.message, '— start manually from UI');
       });
-  } else {
+  } else if (!dtCredentials.environmentUrl) {
     console.log('[MCP] No Dynatrace environment configured — MCP Server will start when you connect via UI');
+  } else {
+    console.log('[MCP] Automatic MCP startup disabled by BIZOBS_DISABLE_MCP_AUTO_START=true');
   }
   
   // Start periodic health monitoring every 15 minutes
@@ -5178,7 +5202,26 @@ app.use((err, req, res, next) => {
     } else {
       console.log('⚠️  Nemesis AI Agent: Skipped (scheduler not compiled)');
     }
-    
+
+    // CEO Agent: orchestrates Finance, Operations, Support sub-agents per journey
+    if (ceoAgent?.startCeoScheduler) {
+      // Register any journeys that are already running at startup
+      const runningMeta = getChildServiceMeta();
+      const seenKeys = new Set();
+      for (const meta of Object.values(runningMeta)) {
+        const key = `${meta.companyName}::${meta.journeyType}`;
+        if (meta.companyName && meta.journeyType && !seenKeys.has(key)) {
+          seenKeys.add(key);
+          ceoAgent.registerJourney(meta.companyName, meta.journeyType, meta.domain || '');
+        }
+      }
+      ceoAgent.startCeoScheduler(5 * 60 * 1000); // 5-minute cycle
+      global.ceoAgent = ceoAgent;
+      console.log(`✅ CEO AI Agent: Started (${seenKeys.size} journeys registered, 5-minute cycle)`);
+    } else {
+      console.log('⚠️  CEO AI Agent: Skipped (compile agents first with npm run build:agents)');
+    }
+
     // Fix-It Agent: triggered by Dynatrace workflow webhook (POST /api/workflow-webhook/problem)
     // No auto-polling — Dynatrace detects problems and calls the webhook (~5-10 min after problem opens)
     console.log('✅ Fix-It AI Agent: Ready (workflow webhook mode — waiting for Dynatrace problem notifications)');
@@ -5194,7 +5237,7 @@ app.use((err, req, res, next) => {
   // Check for environment variable first, then check if we can load from some config
   const dtEnvironment = process.env.DT_ENVIRONMENT || process.env.DT_MCP_ENVIRONMENT;
   
-  if (dtEnvironment) {
+  if (dtEnvironment && String(process.env.BIZOBS_DISABLE_MCP_AUTO_START || '').toLowerCase() !== 'true') {
     console.log(`🚀 Starting Dynatrace MCP Server for environment: ${dtEnvironment}`);
     
     // Start MCP server automatically
@@ -5245,6 +5288,8 @@ app.use((err, req, res, next) => {
       mcpServerStatus = code === 0 ? 'stopped' : 'error';
       mcpServerProcess = null;
     });
+  } else if (dtEnvironment) {
+    console.log('[MCP] Automatic MCP startup disabled by BIZOBS_DISABLE_MCP_AUTO_START=true');
   } else {
     console.log('ℹ️  No DT_ENVIRONMENT set - MCP server will start on first connection test');
     console.log('💡 Set DT_ENVIRONMENT env var to auto-start MCP server on app startup');
@@ -5308,13 +5353,31 @@ app.use((err, req, res, next) => {
     console.log('💡 Will auto-start when you create a journey simulation');
     console.log('💡 Or set ENABLE_CONTINUOUS_JOURNEYS=true to start immediately');
   }
+
+  // Initialize default company services only when explicitly enabled.
+  // If a company has dormant services, skip auto-start for that company.
+  const startupDefaultsEnabled = String(process.env.ENABLE_STARTUP_DEFAULT_SERVICES || '').toLowerCase() === 'true';
+  if (startupDefaultsEnabled) {
+    const dormantCompanies = getDormantCompanyNames();
+    if (dormantCompanies.length > 0) {
+      console.log(`⏭️ [Startup Initializer] Skipping dormant companies: ${dormantCompanies.join(', ')}`);
+    }
+    initializeDefaultServices(PORT, { skipCompanies: dormantCompanies }).catch(err => {
+      console.warn('⚠️ [Startup Initializer] Error during initialization:', err.message);
+    });
+  } else {
+    console.log('ℹ️ [Startup Initializer] Disabled (set ENABLE_STARTUP_DEFAULT_SERVICES=true to enable)');
+  }
 });
 
 })(); // end async startup IIFE
 
 // Graceful shutdown
-process.on('SIGTERM', () => {
+process.on('SIGTERM', async () => {
+  serviceTagSync?.stop();
   console.log('🛑 Received SIGTERM, shutting down gracefully...');
+  global.stoppingEverything = true;
+  await stopJourneyLoads({ preserveDesiredState: true });
   
   // Stop auto-load watcher and all auto-loads
   stopAutoLoadWatcher();
@@ -5345,7 +5408,7 @@ process.on('SIGTERM', () => {
   }
   
   // Close child services
-  stopAllServices();
+  await stopAllServices({ preserveDesiredState: true });
   
   server.close(() => {
     console.log('👋 Server closed');
@@ -5353,8 +5416,11 @@ process.on('SIGTERM', () => {
   });
 });
 
-process.on('SIGINT', () => {
+process.on('SIGINT', async () => {
+  serviceTagSync?.stop();
   console.log('🛑 Received SIGINT, shutting down gracefully...');
+  global.stoppingEverything = true;
+  await stopJourneyLoads({ preserveDesiredState: true });
   
   // Stop auto-load watcher and all auto-loads
   stopAutoLoadWatcher();
@@ -5385,7 +5451,7 @@ process.on('SIGINT', () => {
   }
   
   // Close child services using service manager
-  stopAllServices();
+  await stopAllServices({ preserveDesiredState: true });
   
   server.close(() => {
     console.log('👋 Server closed');

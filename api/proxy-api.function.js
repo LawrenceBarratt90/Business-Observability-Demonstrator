@@ -95,6 +95,62 @@ export default async function (payload) {
             };
         }
         if (action === 'get-services') {
+            const toJourneyLabel = (slug) => String(slug || '')
+                .replace(/[-_]+/g, ' ')
+                .replace(/([a-z])([A-Z])/g, '$1 $2')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .replace(/\b\w/g, (m) => m.toUpperCase());
+            const inferJourneyTypeFromServiceName = (serviceName) => {
+                const parts = String(serviceName || '').split('-').filter(Boolean);
+                if (parts.length < 3)
+                    return null;
+                return toJourneyLabel(parts[parts.length - 1]);
+            };
+            const mapByCompanyToChildServices = (companies) => {
+                const rows = [];
+                for (const company of (companies || [])) {
+                    for (const svc of (company?.services || [])) {
+                        const serviceName = svc?.serviceName || svc?.service || 'unknown';
+                        const inferredJourney = svc?.journeyType || inferJourneyTypeFromServiceName(serviceName);
+                        rows.push({
+                            service: serviceName,
+                            pid: svc?.pid ?? null,
+                            port: svc?.port ?? null,
+                            companyName: company?.companyName || svc?.companyName || 'unknown',
+                            domain: svc?.domain || null,
+                            industryType: company?.industryType || svc?.industryType || null,
+                            journeyType: inferredJourney || null,
+                            journeyDetail: svc?.journeyDetail || inferredJourney || null,
+                            stepName: svc?.displayName || svc?.stepName || serviceName,
+                            baseServiceName: svc?.displayName || svc?.baseServiceName || serviceName,
+                            createdByUserEmail: svc?.createdByUserEmail || null,
+                            createdByUserName: svc?.createdByUserName || null,
+                            startTime: svc?.startTime || null,
+                            status: svc?.status || 'unknown',
+                            running: svc?.status === 'running',
+                        });
+                    }
+                }
+                return rows;
+            };
+            try {
+                const groupedRes = await fetch(`${baseUrl}/api/admin/services/by-company`, {
+                    method: 'GET',
+                    signal: AbortSignal.timeout(4000),
+                });
+                const groupedData = await groupedRes.json();
+                if (Array.isArray(groupedData?.companies)) {
+                    return {
+                        success: true,
+                        status: groupedRes.status,
+                        data: { childServices: mapByCompanyToChildServices(groupedData.companies), source: 'admin-services-by-company' },
+                    };
+                }
+            }
+            catch (_a) {
+                // Fall through to /api/health
+            }
             const healthRes = await fetch(`${baseUrl}/api/health`, {
                 method: 'GET',
                 signal: AbortSignal.timeout(8000),
@@ -541,6 +597,20 @@ export default async function (payload) {
                 return { success: false, error: 'No configs specified to deploy' };
             }
             const results = {};
+            const pipelineSchemaCandidates = ['builtin:openpipeline.bizevents.pipelines', 'builtin:openpipeline.events.pipelines'];
+            const routingSchemaCandidates = ['builtin:openpipeline.bizevents.routing', 'builtin:openpipeline.events.routing'];
+            const getSettingsBySchemas = async (schemaIds, fields, pageSize = 50) => {
+                for (const schemaId of schemaIds) {
+                    try {
+                        const result = await settingsObjectsClient.getSettingsObjects({ schemaIds: schemaId, fields, pageSize });
+                        return { schemaId, result };
+                    }
+                    catch {
+                        // Try next schema candidate.
+                    }
+                }
+                throw new Error(`No readable schema from candidates: ${schemaIds.join(', ')}`);
+            };
             for (const configKey of configs) {
                 try {
                     if (configKey === 'biz-events') {
@@ -589,10 +659,7 @@ export default async function (payload) {
                         // Create FULL pipeline via Settings API (bizevents.pipelines)
                         // Includes processors, costAllocation, and all section arrays — matching exact tenant config
                         // Check if already exists — search both top-level value and nested pipelines arrays
-                        const existingPipeline = await settingsObjectsClient.getSettingsObjects({
-                            schemaIds: 'builtin:openpipeline.bizevents.pipelines',
-                            pageSize: 50,
-                        });
+                        const { schemaId: activePipelineSchema, result: existingPipeline } = await getSettingsBySchemas(pipelineSchemaCandidates, undefined, 50);
                         const matchNames = ['bizobs-template-pipeline'];
                         const matchDisplayNames = ['Business Observability Demonstrator', 'Business Outcome Engine', 'Business Observability Generator', 'BizObs Template Pipeline'];
                         const matchingPipeline = (existingPipeline.items || []).find((i) => {
@@ -614,7 +681,7 @@ export default async function (payload) {
                             try {
                                 const pipelineResponse = await settingsObjectsClient.postSettingsObjects({
                                     body: [{
-                                            schemaId: 'builtin:openpipeline.bizevents.pipelines',
+                                            schemaId: activePipelineSchema,
                                             scope: 'environment',
                                             value: {
                                                 metadataList: [],
@@ -640,6 +707,16 @@ export default async function (payload) {
                                                             enabled: true,
                                                             dql: {
                                                                 script: 'fieldsAdd  event.type = if(json.hasError == true, concat(event.type, ``, " - Exception"), else:{`event.type`})',
+                                                            },
+                                                        },
+                                                        {
+                                                            id: 'processor_Primary_Tags_Enrichment_' + Math.floor(Math.random() * 10000),
+                                                            type: 'dql',
+                                                            matcher: 'true',
+                                                            description: 'Primary Tags Enrichment',
+                                                            enabled: true,
+                                                            dql: {
+                                                                script: 'fieldsAdd primary_tags.company = coalesce(json.companyName, additionalfields.companyName), primary_tags.journey_type = coalesce(json.journeyType, additionalfields.journeyType), primary_tags.domain = coalesce(json.domain, additionalfields.domain), primary_tags.industry = coalesce(json.industryType, additionalfields.industryType)',
                                                             },
                                                         },
                                                     ],
@@ -679,11 +756,7 @@ export default async function (payload) {
                                 if (configs.includes('openpipeline-routing') && newPipelineObjectId) {
                                     try {
                                         // Fetch existing routing object (there's always at least a default one)
-                                        const existingRouting = await settingsObjectsClient.getSettingsObjects({
-                                            schemaIds: 'builtin:openpipeline.bizevents.routing',
-                                            fields: 'objectId,value',
-                                            pageSize: 10,
-                                        });
+                                        const { schemaId: activeRoutingSchema, result: existingRouting } = await getSettingsBySchemas(routingSchemaCandidates, 'objectId,value', 10);
                                         if (existingRouting.items && existingRouting.items.length > 0) {
                                             // The routing schema has ONE settings object with a routingEntries[] array
                                             const routingItem = existingRouting.items[0];
@@ -706,7 +779,7 @@ export default async function (payload) {
                                                 console.log(`[deploy] Routing: adding entry with pipelineId=${newPipelineObjectId}, total entries=${routingValue.routingEntries.length}`);
                                                 await settingsObjectsClient.postSettingsObjects({
                                                     body: [{
-                                                            schemaId: 'builtin:openpipeline.bizevents.routing',
+                                                            schemaId: activeRoutingSchema,
                                                             scope: 'environment',
                                                             value: routingValue,
                                                         }],
@@ -718,7 +791,7 @@ export default async function (payload) {
                                             // No existing routing object — create one from scratch
                                             await settingsObjectsClient.postSettingsObjects({
                                                 body: [{
-                                                        schemaId: 'builtin:openpipeline.bizevents.routing',
+                                                        schemaId: activeRoutingSchema,
                                                         scope: 'environment',
                                                         value: {
                                                             routingEntries: [{
@@ -760,11 +833,7 @@ export default async function (payload) {
                         if (results['openpipeline-routing'])
                             continue;
                         // Routing requested alone — find the Demonstrator pipeline objectId
-                        const pipelineCheck = await settingsObjectsClient.getSettingsObjects({
-                            schemaIds: 'builtin:openpipeline.bizevents.pipelines',
-                            fields: 'objectId,value',
-                            pageSize: 50,
-                        });
+                        const { result: pipelineCheck } = await getSettingsBySchemas(pipelineSchemaCandidates, 'objectId,value', 50);
                         const bizobsPipeline = (pipelineCheck.items || []).find((i) => i.value?.customId === 'bizobs-template-pipeline' || i.value?.displayName === 'Business Observability Demonstrator' || i.value?.displayName === 'Business Outcome Engine' || i.value?.displayName === 'Business Observability Generator' || i.value?.displayName === 'BizObs Template Pipeline');
                         if (!bizobsPipeline) {
                             results['openpipeline-routing'] = { success: false, error: 'Pipeline "Business Observability Demonstrator" must be created first — deploy the Pipeline step before Routing' };
@@ -772,11 +841,7 @@ export default async function (payload) {
                         else {
                             const pipelineObjectId = bizobsPipeline.objectId;
                             // Fetch existing routing object
-                            const existingRouting = await settingsObjectsClient.getSettingsObjects({
-                                schemaIds: 'builtin:openpipeline.bizevents.routing',
-                                fields: 'objectId,value',
-                                pageSize: 10,
-                            });
+                            const { schemaId: activeRoutingSchema, result: existingRouting } = await getSettingsBySchemas(routingSchemaCandidates, 'objectId,value', 10);
                             if (existingRouting.items && existingRouting.items.length > 0) {
                                 const routingItem = existingRouting.items[0];
                                 const routingValue = JSON.parse(JSON.stringify(routingItem.value));
@@ -797,7 +862,7 @@ export default async function (payload) {
                                     console.log(`[deploy] Routing standalone: adding entry with pipelineId=${pipelineObjectId}`);
                                     await settingsObjectsClient.postSettingsObjects({
                                         body: [{
-                                                schemaId: 'builtin:openpipeline.bizevents.routing',
+                                                schemaId: activeRoutingSchema,
                                                 scope: 'environment',
                                                 value: routingValue,
                                             }],
@@ -809,7 +874,7 @@ export default async function (payload) {
                                 // No existing routing object — create from scratch
                                 await settingsObjectsClient.postSettingsObjects({
                                     body: [{
-                                            schemaId: 'builtin:openpipeline.bizevents.routing',
+                                            schemaId: activeRoutingSchema,
                                             scope: 'environment',
                                             value: {
                                                 routingEntries: [{

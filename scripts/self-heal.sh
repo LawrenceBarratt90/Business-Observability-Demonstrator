@@ -7,6 +7,7 @@ set -e
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 NODE="${NODE_BIN:-$(command -v node 2>/dev/null || true)}"
 NPX="${NPX_BIN:-$(command -v npx 2>/dev/null || true)}"
+PORT="${PORT:-8080}"
 LOG_DIR="$APP_DIR/logs"
 LOG="$LOG_DIR/server.log"
 
@@ -27,6 +28,78 @@ fi
 log() {
   echo "[self-heal] $(date '+%Y-%m-%d %H:%M:%S') $*" | tee -a "$LOG"
 }
+
+cleanup_stale_servers() {
+  local stale_found=false
+  local pids pid cwd cmdline
+
+  # Any matching server process here is stale because ExecStart has not started yet.
+  pids="$(pgrep -f "node .*server.js" 2>/dev/null || true)"
+  for pid in $pids; do
+    [[ -d "/proc/$pid" ]] || continue
+    cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+    if [[ "$cwd" == "$APP_DIR" ]] || [[ "$cmdline" == *"$APP_DIR/server.js"* ]] || [[ "$cmdline" == *" --require ./otel.cjs server.js"* ]]; then
+      stale_found=true
+      log "⚠️  Found stale BizObs server process (PID $pid) — stopping it"
+      kill "$pid" 2>/dev/null || true
+    fi
+  done
+
+  if [[ "$stale_found" == true ]]; then
+    sleep 1
+    pids="$(pgrep -f "node .*server.js" 2>/dev/null || true)"
+    for pid in $pids; do
+      [[ -d "/proc/$pid" ]] || continue
+      cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
+      cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+      if [[ "$cwd" == "$APP_DIR" ]] || [[ "$cmdline" == *"$APP_DIR/server.js"* ]] || [[ "$cmdline" == *" --require ./otel.cjs server.js"* ]]; then
+        log "⚠️  Force-stopping stale BizObs server process (PID $pid)"
+        kill -9 "$pid" 2>/dev/null || true
+      fi
+    done
+  fi
+}
+
+cleanup_stale_servers
+
+cleanup_conflicting_docker_containers() {
+  local line cid cname cimage
+  command -v docker >/dev/null 2>&1 || return 0
+
+  while IFS='|' read -r cid cname cimage; do
+    [[ -n "$cid" ]] || continue
+    if [[ "$cname" == *"bizobs"* ]] || [[ "$cimage" == *"bizobs"* ]] || [[ "$cimage" == *"business-observability"* ]]; then
+      log "⚠️  Stopping Docker container using port $PORT: $cname ($cid)"
+      docker update --restart=no "$cid" >/dev/null 2>&1 || true
+      docker stop "$cid" >/dev/null 2>&1 || true
+    else
+      log "❌ Port $PORT is in use by non-BizObs Docker container: $cname ($cid, image: $cimage)"
+      exit 1
+    fi
+  done < <(docker ps --filter "publish=$PORT" --format '{{.ID}}|{{.Names}}|{{.Image}}' 2>/dev/null || true)
+}
+
+cleanup_conflicting_docker_containers
+
+# Ensure target port is free. If occupied by another BizObs process, reclaim it.
+# If occupied by a non-BizObs process, fail fast so we do not kill unrelated workloads.
+if command -v fuser >/dev/null 2>&1; then
+  port_pids="$(fuser -n tcp "$PORT" 2>/dev/null || true)"
+  for pid in $port_pids; do
+    [[ -d "/proc/$pid" ]] || continue
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+    if [[ "$cmdline" == *"server.js"* ]] || [[ "$cmdline" == *"otel.cjs"* ]]; then
+      log "⚠️  Reclaiming port $PORT from stale BizObs-like process (PID $pid)"
+      kill "$pid" 2>/dev/null || true
+      sleep 1
+      kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+    else
+      log "❌ Port $PORT is owned by a non-BizObs process (PID $pid): $cmdline"
+      exit 1
+    fi
+  done
+fi
 
 # 1. Ensure data directory exists (for field-repo.json etc.)
 if [ ! -d "$APP_DIR/data" ]; then

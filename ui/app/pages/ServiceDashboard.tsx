@@ -6,34 +6,45 @@ import { Button } from '@dynatrace/strato-components/buttons';
 import { TitleBar } from '@dynatrace/strato-components-preview/layouts';
 import Colors from '@dynatrace/strato-design-tokens/colors';
 import { getEnvironmentUrl } from '@dynatrace-sdk/app-environment';
+import { functions } from '@dynatrace-sdk/app-utils';
 import { InfoButton } from '../components/InfoButton';
+import { canonicalJourneyPrimaryTag, normalizePrimaryTagValue } from '../utils/tagNormalizer';
+import { loadAppSettings } from '../services/app-settings';
 
-const API_BASE = 'http://YOUR_SERVER_IP:8080/api';
+type ApiSettings = {
+  host: string;
+  port: string;
+  protocol: string;
+};
 
-/** Build a URL to the Dynatrace Services Explorer filtered by [Environment] tags */
+const DEFAULT_API_SETTINGS: ApiSettings = {
+  host: 'localhost',
+  port: '8080',
+  protocol: 'http',
+};
+
+/** Build a URL to the Dynatrace Services Explorer filtered by latest primary_tags */
 const getServicesUiUrl = (companyName: string, journeyType?: string) => {
   const tenantUrl = (() => { try { return getEnvironmentUrl().replace(/\/$/, ''); } catch { return 'https://YOUR_TENANT_ID.apps.dynatracelabs.com'; } })();
-  const normalizeTagValue = (value: string) => value.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
-  const filterParts = [
-    'tags = "[Environment]app:bizobs-journey"',
-    `tags = "[Environment]company:${normalizeTagValue(companyName)}"`,
-  ];
-  if (journeyType) {
-    filterParts.push(`tags = "[Environment]journey-type:${normalizeTagValue(journeyType)}"`);
-  }
-  const filter = filterParts.join(' AND ');
-  return `${tenantUrl}/ui/apps/dynatrace.services/explorer?perspective=performance&sort=entity%3Aascending#filtering=${encodeURIComponent(filter)}`;
+  const companyTag = normalizePrimaryTagValue(companyName);
+  const journeyTag = canonicalJourneyPrimaryTag(String(journeyType || ''));
+  const journeyFilter = journeyTag ? `primary_tags.journey_type = ${journeyTag}` : '';
+  const filter = journeyFilter
+    ? `primary_tags.company = ${companyTag} AND ${journeyFilter}`
+    : `primary_tags.company = ${companyTag}`;
+  return `${tenantUrl}/ui/apps/dynatrace.services/explorer/services?perspective=performance&sort=healthIndicators%3Adescending#filtering=${encodeURIComponent(filter)}`;
 };
 
 interface Service {
   company: string;
   service: string;
   status: string;
+  logicalService?: boolean;
   port?: number;
   baseUrl?: string;
   pid?: number;
   startTime?: string;
-  uptime?: string;
+  uptime?: number;
 }
 
 export const ServiceDashboard = () => {
@@ -41,6 +52,32 @@ export const ServiceDashboard = () => {
   const [loading, setLoading] = useState(true);
   const [lastUpdate, setLastUpdate] = useState<Date>(new Date());
   const [selectedTab, setSelectedTab] = useState<'all' | 'running' | 'stopped'>('all');
+  const [apiSettings, setApiSettings] = useState<ApiSettings>(DEFAULT_API_SETTINGS);
+
+  useEffect(() => {
+    let isMounted = true;
+
+    const initialize = async () => {
+      try {
+        const loaded = await loadAppSettings();
+        if (isMounted) {
+          setApiSettings({
+            host: loaded.settings.apiHost || DEFAULT_API_SETTINGS.host,
+            port: loaded.settings.apiPort || DEFAULT_API_SETTINGS.port,
+            protocol: loaded.settings.apiProtocol || DEFAULT_API_SETTINGS.protocol,
+          });
+        }
+      } catch {
+        // Keep defaults if settings cannot be loaded.
+      }
+    };
+
+    initialize();
+
+    return () => {
+      isMounted = false;
+    };
+  }, []);
 
   useEffect(() => {
     loadServices();
@@ -49,13 +86,36 @@ export const ServiceDashboard = () => {
       setLastUpdate(new Date());
     }, 5000); // Refresh every 5 seconds
     return () => clearInterval(interval);
-  }, []);
+  }, [apiSettings.host, apiSettings.port, apiSettings.protocol]);
+
+  const apiBaseUrl = `${apiSettings.protocol}://${apiSettings.host}:${apiSettings.port}/api`;
 
   const loadServices = async () => {
     try {
-      const response = await fetch(`${API_BASE}/admin/services/status`);
-      const data = await response.json();
-      setServices(data.services || []);
+      const response = await functions.call('proxy-api', {
+        data: {
+          action: 'get-services',
+          apiHost: apiSettings.host,
+          apiPort: apiSettings.port,
+          apiProtocol: apiSettings.protocol,
+        },
+      });
+      const payload = await response.json() as any;
+      const childServices = Array.isArray(payload?.data?.childServices) ? payload.data.childServices : [];
+
+      const mappedServices: Service[] = childServices.map((svc: any) => ({
+        company: svc.companyName || svc.companyContext?.companyName || 'unknown',
+        service: svc.service || svc.serviceName || 'unknown',
+        status: svc.status || (svc.running ? 'running' : 'stopped'),
+        logicalService: svc.logicalService === true,
+        port: svc.port,
+        pid: svc.pid,
+        startTime: svc.startTime,
+        uptime: typeof svc.uptime === 'number' ? svc.uptime : undefined,
+        baseUrl: svc.port ? `${apiSettings.protocol}://${apiSettings.host}:${svc.port}` : undefined,
+      }));
+
+      setServices(mappedServices);
       setLoading(false);
     } catch (error) {
       console.error('Failed to load services:', error);
@@ -65,10 +125,14 @@ export const ServiceDashboard = () => {
 
   const stopService = async (company: string, service: string) => {
     try {
-      await fetch(`${API_BASE}/admin/services/stop`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ company, service })
+      await functions.call('proxy-api', {
+        data: {
+          action: 'stop-service',
+          apiHost: apiSettings.host,
+          apiPort: apiSettings.port,
+          apiProtocol: apiSettings.protocol,
+          body: { companyName: company, serviceName: service },
+        },
       });
       await loadServices();
     } catch (error) {
@@ -78,10 +142,14 @@ export const ServiceDashboard = () => {
 
   const startService = async (company: string, service: string) => {
     try {
-      await fetch(`${API_BASE}/admin/ensure-service`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ company, service })
+      await functions.call('proxy-api', {
+        data: {
+          action: 'start-service',
+          apiHost: apiSettings.host,
+          apiPort: apiSettings.port,
+          apiProtocol: apiSettings.protocol,
+          body: { companyName: company, serviceName: service },
+        },
       });
       await loadServices();
     } catch (error) {
@@ -92,7 +160,14 @@ export const ServiceDashboard = () => {
   const stopAllServices = async () => {
     if (!confirm('Stop all running services?')) return;
     try {
-      await fetch(`${API_BASE}/admin/services/stop-all`, { method: 'POST' });
+      await functions.call('proxy-api', {
+        data: {
+          action: 'stop-all-services',
+          apiHost: apiSettings.host,
+          apiPort: apiSettings.port,
+          apiProtocol: apiSettings.protocol,
+        },
+      });
       await loadServices();
     } catch (error) {
       console.error('Failed to stop all services:', error);
@@ -234,7 +309,7 @@ export const ServiceDashboard = () => {
               borderRadius: 8
             }}>
               <Heading level={3} style={{ marginBottom: 16 }}>No services {selectedTab !== 'all' ? selectedTab : 'available'}</Heading>
-              <Paragraph>Start services from the home page or using the API</Paragraph>
+              <Paragraph>Start services from the home page or using the API at {apiBaseUrl}</Paragraph>
             </div>
           ) : (
             <div>
@@ -277,7 +352,7 @@ export const ServiceDashboard = () => {
                               onClick={() => stopService(service.company, service.service)}
                               style={{ padding: '4px 8px' }}
                             >
-                              ⏹️ Stop
+                              {service.logicalService ? 'Stop Journey' : 'Stop'}
                             </Button>
                           ) : (
                             <Button 
@@ -285,7 +360,7 @@ export const ServiceDashboard = () => {
                               onClick={() => startService(service.company, service.service)}
                               style={{ padding: '4px 8px' }}
                             >
-                              ▶️ Start
+                              {service.logicalService ? 'Start Journey' : 'Start'}
                             </Button>
                           )}
                         </Flex>
@@ -305,9 +380,9 @@ export const ServiceDashboard = () => {
                           </div>
                         )}
 
-                        {service.uptime && (
+                        {typeof service.uptime === 'number' && service.uptime > 0 && (
                           <Paragraph style={{ fontSize: 11, marginTop: 8, opacity: 0.6 }}>
-                            Uptime: {service.uptime}
+                            Uptime: {service.uptime}s
                           </Paragraph>
                         )}
                       </div>

@@ -2,6 +2,8 @@
 # ============================================================
 #  Business Observability Demonstrator — Full Deployment Script
 # ============================================================
+#  Legacy single-process installer. For current deployment use ./bizobs
+#  install from the repository root; do not run this on a migrated host.
 #
 #  Usage:
 #    bash deploy.sh

@@ -58,10 +58,6 @@ char correlation_id[64];
 char customer_id[64];
 char session_id[64];
 char trace_id[64];
-char correlation_id[64];
-char customer_id[64];
-char session_id[64];
-char trace_id[64];
 
 // Demo customer profiles for realistic simulation
 char* customer_names[] = {
@@ -184,7 +180,7 @@ int Action() {
     
     // Use exact journey format as single simulation - with journey.steps structure
     web_custom_request("${stepName}_Journey_Step",
-        "URL=http://localhost:8080/api/journey-simulation/simulate-journey",
+        "URL=http://localhost:${process.env.PORT || process.env.MAIN_SERVER_PORT || 8080}/api/journey-simulation/simulate-journey",
         "Method=POST",
         "Resource=0",
         "RecContentType=application/json",
@@ -258,30 +254,6 @@ int Action() {
     // Log completion with full context
     lr_output_message("Journey completed for {customer_name} - Total time: %d ms, Correlation: {correlation_id}", 
                      lr_get_transaction_duration("Full_Customer_Journey"));
-    
-    // Optional: Add business events for completion tracking
-    web_add_header("x-dynatrace-test", dt_test_header);
-    web_add_header("x-correlation-id", "{correlation_id}");
-    web_add_header("Content-Type", "application/json");
-    
-    web_custom_request("Journey_Completion_Event",
-        "URL=http://localhost:8080/api/journey-simulation/simulate-journey",
-        "Method=POST",
-        "Resource=0",
-        "RecContentType=application/json",
-        "Body="
-        "{"
-        "\\"eventType\\": \\"journey_completed\\","
-        "\\"correlationId\\": \\"{correlation_id}\\","
-        "\\"customerId\\": \\"{customer_id}\\","
-        "\\"companyName\\": \\"${companyName}\\","
-        "\\"customerName\\": \\"{customer_name}\\","
-        "\\"customerSegment\\": \\"{customer_segment}\\","
-        "\\"totalSteps\\": ${steps.length},"
-        "\\"loadTest\\": true,"
-        "\\"completionTime\\": \\"" + lr_eval_string("{TimeNow}") + "\\""
-        "}",
-        LAST);
     
     return 0;
 }`;
@@ -376,7 +348,7 @@ DOMAIN="${domain}"
 TEST_ID="${testId}"
 JOURNEY_INTERVAL=${journeyInterval}
 DURATION=${duration}
-BASE_URL="http://localhost:8080"
+BASE_URL="http://localhost:${process.env.PORT || process.env.MAIN_SERVER_PORT || 8080}"
 
 # Calculate total journeys for sequential execution
 TOTAL_JOURNEYS=$((DURATION / JOURNEY_INTERVAL))
@@ -484,25 +456,6 @@ EOF
         
         echo "$(date): Journey \$journey_number - Full_Journey - HTTP: \$HTTP_CODE - Response Time: \${RESPONSE_TIME}ms - Correlation: \$correlation_id" >> "$log_file"
         
-    # Send journey completion event
-    curl -s -o /dev/null \\
-        -X POST \\
-        -H "Content-Type: application/json" \\
-        -H "X-dynaTrace: TSN=Journey_Completion;LSN=${LSN};LTN=${LTN};VU=\$journey_number;SI=CurlSimulation;PC=BizObs-Demo;AN=${companyName};CID=\$correlation_id" \\
-        -H "x-correlation-id: \$correlation_id" \\
-        -d '{
-            "eventType": "journey_completed",
-            "correlationId": "'\$correlation_id'",
-            "customerId": "'\$customer_id'",
-            "companyName": "${companyName}",
-            "customerName": "'\$customer_name'",
-            "customerSegment": "'\$customer_segment'",
-            "totalSteps": ${steps.length},
-            "loadTest": true,
-            "completionTime": "'$(date -Iseconds)'"
-        }' \\
-        "\$BASE_URL/api/journey-simulation/simulate-journey"
-    
     local journey_end=$(date +%s)
     local journey_time=$((journey_end - journey_start))
     echo "$(date): Journey \$journey_number completed for \$customer_name in \${journey_time}s" >> "$log_file"

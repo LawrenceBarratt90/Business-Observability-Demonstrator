@@ -49,6 +49,40 @@ const getAuditUser = () => {
   };
 };
 
+const buildJourneyTemplateName = (companyNameValue: string, journeyNameValue?: string) => {
+  const company = String(companyNameValue || '').trim() || 'Company';
+  const journey = String(journeyNameValue || '').trim();
+  const refinedJourney = journey
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!refinedJourney) return company;
+  const shortJourney = refinedJourney.length > 48 ? `${refinedJourney.slice(0, 45).trim()}...` : refinedJourney;
+  return `${company} — ${shortJourney}`;
+};
+
+const trackJourneyCreated = (
+  creationMode: 'manual' | 'ai-agent' | 'pasted-ai',
+  journeyId: string,
+  journeyLabel: string,
+  companyNameValue: string,
+  journeyTypeValue: string,
+  stepCount?: number
+) => {
+  void trackUiUsage('journey-created', 'journey', {
+    pagePath: '/',
+    creationMode,
+    journeyId,
+    journeyLabel,
+    journeyName: journeyLabel,
+    companyName: companyNameValue,
+    journeyType: journeyTypeValue,
+    stepCount,
+  });
+};
+
 /** Build a URL to the Dynatrace Services Explorer filtered by [Environment] tags */
 const getServicesUiUrl = (companyName: string, journeyType?: string) => {
   // Match the DT_TAGS encoding: replace non-alphanumeric chars with underscore, then lowercase
@@ -77,7 +111,7 @@ interface ApiSettingsFull {
 }
 
 const DEFAULT_SETTINGS: ApiSettingsFull = {
-  apiHost: 'bizobs-demonstrator',
+  apiHost: 'localhost',
   apiPort: '8080',
   apiProtocol: 'http',
   enableAutoGeneration: false,
@@ -86,6 +120,8 @@ const DEFAULT_SETTINGS: ApiSettingsFull = {
 interface RunningService {
   service: string;
   running: boolean;
+  status?: string;
+  dormant?: boolean;
   pid: number;
   port?: number;
   companyName?: string;
@@ -296,6 +332,7 @@ export const HomePage = () => {
 
   // Settings modal tab state
   const [settingsTab, setSettingsTab] = useState<'config' | 'edgeconnect' | 'system' | 'copilot'>('config');
+  const [journeyPromptMode, setJourneyPromptMode] = useState<'manual' | 'agentic'>('manual');
 
   // System maintenance state
   const [systemHealth, setSystemHealth] = useState<any>(null);
@@ -643,6 +680,7 @@ export const HomePage = () => {
   const [isLoadingJourneys, setIsLoadingJourneys] = useState(false);
   const [journeysStatus, setJourneysStatus] = useState('');
   const [journeyAssets, setJourneyAssets] = useState<Record<string, { dashboard: { exists: boolean; id: string; url: string; name?: string }; bizflow: { exists: boolean; name?: string } }>>({});
+  const [expandedDormantGroups, setExpandedDormantGroups] = useState<Set<string>>(new Set());
 
   // Dashboard generation state
   const [dashboardUrl, setDashboardUrl] = useState<string | null>(null);
@@ -1295,7 +1333,11 @@ export const HomePage = () => {
     // Extract the first valid host pattern from an online EdgeConnect (prefer online, fallback to any)
     const onlineEc = edgeConnects.find((ec: any) => (ec.metadata?.instances || []).length > 0) || edgeConnects[0];
     const patterns: string[] = onlineEc?.hostPatterns || [];
-    const candidateHost = patterns.find((p: string) => p && p !== 'localhost' && p !== '127.0.0.1');
+    // Prefer an advertised private IP over a bare hostname. AppEngine resolves
+    // EdgeConnect host patterns remotely; the bare local alias may fail DNS
+    // resolution there even when it works on the backend host.
+    const candidateHost = patterns.find((p: string) => /^(?:\d{1,3}\.){3}\d{1,3}$/.test(p))
+      || patterns.find((p: string) => p && p !== 'localhost' && p !== '127.0.0.1');
     if (!candidateHost) return;
 
     // Auto-sync if host is default OR stale (no longer present in current EC host patterns).
@@ -1789,63 +1831,112 @@ export const HomePage = () => {
   const openJourneysModal = async () => {
     setShowJourneysModal(true);
     setJourneysStatus('');
-    await Promise.all([loadJourneysData(), loadDormantServices()]);
+    await loadJourneysData();
   };
 
   const loadJourneysData = async () => {
     setIsLoadingJourneys(true);
     try {
-      const [result, dormantResult] = await Promise.all([
-        callProxyWithRetry(
-          { action: 'get-services', apiHost: apiSettings.host, apiPort: apiSettings.port, apiProtocol: apiSettings.protocol }
-        ) as Promise<any>,
-        callProxyWithRetry(
-          { action: 'get-dormant-services', apiHost: apiSettings.host, apiPort: apiSettings.port, apiProtocol: apiSettings.protocol }
-        ) as Promise<any>,
-      ]);
-      if (result.success && result.data?.childServices) {
-        const services: RunningService[] = [...(result.data.childServices || []), ...((dormantResult.success && dormantResult.data?.dormantServices) ? dormantResult.data.dormantServices : [])].filter((service, index, all) => {
-          const journeyKey = service.journeyType || service.journeyDetail || 'Unknown';
-          const key = [service.companyName, journeyKey, service.baseServiceName || service.service, service.stepName].join('::');
-          return index === all.findIndex((candidate) => {
-            const candidateJourneyKey = candidate.journeyType || candidate.journeyDetail || 'Unknown';
-            const candidateKey = [candidate.companyName, candidateJourneyKey, candidate.baseServiceName || candidate.service, candidate.stepName].join('::');
-            return candidateKey === key;
-          });
-        });
-        setJourneysData(services);
-        const count = services.length;
-        const activeCount = (result.data.childServices || []).length;
-        setJourneysStatus(count > 0 ? `${count} service(s) across active and dormant journeys (${activeCount} active)` : 'No journeys found');
+      const pageSize = 100;
+      let page = 1;
+      let firstPageRendered = false;
+      let totalItems = 0;
+      let activeCount = 0;
+      let dormantCount = 0;
+      let allInventory: RunningService[] = [];
+      const seen = new Set<string>();
 
-        // Build unique company+journey pairs and check assets
-        if (count > 0) {
-          const pairs = new Map<string, { company: string; journeyType: string }>();
-          services.forEach(s => {
-            const company = s.companyName || 'Unknown';
-            const jType = s.journeyType || s.journeyDetail || 'Unknown';
-            pairs.set(`${company}::${jType}`, { company, journeyType: jType });
-          });
-          try {
-            const assetResult = await callProxyWithRetry({
-              action: 'check-journey-assets',
-              apiHost: '', apiPort: '', apiProtocol: '',
-              body: { journeys: Array.from(pairs.values()) },
-            }) as any;
-            if (assetResult.success && assetResult.data) {
-              setJourneyAssets(assetResult.data);
-            }
-          } catch { /* non-fatal */ }
+      while (true) {
+        const result = await callProxyWithRetry(
+          {
+            action: 'get-service-inventory-page',
+            apiHost: apiSettings.host,
+            apiPort: apiSettings.port,
+            apiProtocol: apiSettings.protocol,
+            body: { page, pageSize, scope: 'all', fresh: '0' },
+          }
+        ) as any;
+
+        if (!result?.success) {
+          throw new Error(result?.data?.error || result?.error || 'Could not retrieve journey data');
         }
+
+        const pageItems: RunningService[] = Array.isArray(result.data?.items) ? result.data.items : [];
+        if (page === 1) {
+          totalItems = Number(result.data?.totalItems || pageItems.length || 0);
+          activeCount = Number(result.data?.activeCount || 0);
+          dormantCount = Number(result.data?.dormantCount || 0);
+        }
+
+        if (pageItems.length > 0) {
+          const uniquePageItems: RunningService[] = [];
+          for (const service of pageItems) {
+            const journeyKey = service.journeyType || service.journeyDetail || 'Unknown';
+            const key = [service.companyName, journeyKey, service.baseServiceName || service.service, service.stepName, service.status || (service.running ? 'running' : 'stopped')].join('::');
+            if (seen.has(key)) continue;
+            seen.add(key);
+            uniquePageItems.push(service);
+          }
+          allInventory = [...allInventory, ...uniquePageItems];
+          setJourneysData(allInventory);
+        }
+
+        if (!firstPageRendered) {
+          setIsLoadingJourneys(false);
+          firstPageRendered = true;
+        }
+
+        const loadedCount = allInventory.length;
+        setJourneysStatus(
+          totalItems > 0
+            ? `${activeCount} running service(s) across active journeys`
+            : `Loaded ${loadedCount} journey service(s)`
+        );
+
+        if (!result.data?.hasMore) {
+          break;
+        }
+
+        page += 1;
+      }
+
+      if (allInventory.length === 0) {
+        allInventory = journeyInventory;
+        setJourneysData(allInventory);
+        // Not an error — the request succeeded with zero results (e.g. after clearing all
+        // journeys). The empty-state card below already communicates this, so avoid an
+        // alarming "could not retrieve" banner when nothing actually failed.
+        setJourneysStatus(allInventory.length > 0 ? 'Using cached journey inventory' : '');
       } else {
-        setJourneysData([]);
-        setJourneysStatus('Could not retrieve journey data');
+        setJourneysStatus(`${allInventory.length} service(s) across active and dormant journeys (${activeCount} running, ${dormantCount} dormant)`);
+      }
+
+      // Fetch asset badges in background once we know the active journey set.
+      const pairs = new Map<string, { company: string; journeyType: string }>();
+      allInventory.forEach((service) => {
+        const company = service.companyName || 'Unknown';
+        const journeyType = service.journeyType || service.journeyDetail || 'Unknown';
+        pairs.set(`${company}::${journeyType}`, { company, journeyType });
+      });
+      if (pairs.size > 0) {
+        void callProxyWithRetry({
+          action: 'check-journey-assets',
+          apiHost: '', apiPort: '', apiProtocol: '',
+          body: { journeys: Array.from(pairs.values()) },
+        }).then((assetResult: any) => {
+          if (assetResult?.success && assetResult.data) {
+            setJourneyAssets(assetResult.data);
+          }
+        }).catch(() => { /* non-fatal — badges will simply not appear */ });
       }
     } catch (error: any) {
-      setJourneysData([]);
-      setJourneysStatus(`❌ ${error.message}`);
+      const fallbackInventory = journeyInventory;
+      setJourneysData(fallbackInventory);
+      setJourneysStatus(fallbackInventory.length > 0
+        ? `⚠️ ${error.message} — showing cached journey inventory`
+        : `❌ ${error.message}`);
+      setIsLoadingJourneys(false);
     }
-    setIsLoadingJourneys(false);
   };
 
 
@@ -1937,7 +2028,11 @@ export const HomePage = () => {
     setIsInjectingChaos(true);
     setChaosStatus(`💉 Injecting chaos on ${injectForm.target}...`);
     try {
-      const payload = { type: injectForm.type, target: injectForm.target, intensity: injectForm.intensity, duration: injectForm.duration };
+      const selected = chaosTargetServices.find(service => (service.baseServiceName || service.service) === injectForm.target);
+      const payload = { type: injectForm.type, target: injectForm.target, intensity: injectForm.intensity, duration: injectForm.duration,
+        ...(selected?.stepName ? { details: { semanticDirective: { stepName: selected.stepName,
+          targetService: selected.service } } } : {}),
+      };
       const result = await chaosProxy('chaos-inject', payload);
       if (result.success) {
         setChaosStatus(`✅ Chaos injected: ${injectForm.type} on ${injectForm.target} (intensity ${injectForm.intensity}, ${injectForm.duration}s)`);
@@ -2582,12 +2677,12 @@ export const HomePage = () => {
   // Generate prompts when moving to step 2
   useEffect(() => {
     if (activeTab === 'step2' && companyName && domain) {
-      const csuite = generateCsuitePrompt({ companyName, domain, requirements });
-      const journey = generateJourneyPrompt({ companyName, domain, requirements });
+      const csuite = generateCsuitePrompt({ companyName, domain, requirements, journeyMode: journeyPromptMode });
+      const journey = generateJourneyPrompt({ companyName, domain, requirements, journeyMode: journeyPromptMode });
       setPrompt1(csuite);
       setPrompt2(journey);
     }
-  }, [activeTab, companyName, domain, requirements]);
+  }, [activeTab, companyName, domain, requirements, journeyPromptMode]);
 
   const copyToClipboard = (text: string, promptName: string) => {
     navigator.clipboard.writeText(text);
@@ -2597,22 +2692,29 @@ export const HomePage = () => {
   // Normalize journey payload to prevent duplicate steps at both journey.steps and top-level steps
   const normalizeJourneyPayload = (parsedResponse: any) => {
     if (!parsedResponse) return parsedResponse;
+
+    const withSelectedExecutionEngine = {
+      ...parsedResponse,
+      journey: parsedResponse.journey
+        ? { ...parsedResponse.journey, executionEngine: journeyPromptMode }
+        : parsedResponse.journey,
+    };
     
-    const hasJourneySteps = Array.isArray(parsedResponse.journey?.steps) && parsedResponse.journey.steps.length > 0;
-    const hasTopLevelSteps = Array.isArray(parsedResponse.steps) && parsedResponse.steps.length > 0;
+    const hasJourneySteps = Array.isArray(withSelectedExecutionEngine.journey?.steps) && withSelectedExecutionEngine.journey.steps.length > 0;
+    const hasTopLevelSteps = Array.isArray(withSelectedExecutionEngine.steps) && withSelectedExecutionEngine.steps.length > 0;
     
     // If both exist, ensure we only send one set of steps via journey.steps
     if (hasJourneySteps && hasTopLevelSteps) {
       console.log('[normalization] Found steps in both journey.steps and top-level steps. Keeping journey.steps only.');
       const normalized = {
-        ...parsedResponse,
+        ...withSelectedExecutionEngine,
         steps: undefined // Remove top-level steps to prevent duplication
       };
       delete normalized.steps; // Explicitly delete
       return normalized;
     }
     
-    return parsedResponse;
+    return withSelectedExecutionEngine;
   };
 
   const getJourneyIdentityFromPayload = (payload: any) => {
@@ -2620,9 +2722,14 @@ export const HomePage = () => {
     const steps = Array.isArray(journey?.steps) ? journey.steps : (Array.isArray(payload?.steps) ? payload.steps : []);
     const resolvedCompanyName = String(journey.companyName || payload?.companyName || steps?.[0]?.companyName || companyName || '').trim();
     const resolvedJourneyType = String(journey.journeyType || journey.journeyDetail || payload?.journeyType || payload?.journeyDetail || domain || '').trim();
+    // Manual and Agentic AI executions run as fully separate services/ports on the backend
+    // even for the same company + journey type, so they must not be treated as duplicates.
+    const executionEngine = String(journey.executionEngine || payload?.executionEngine || 'manual').trim().toLowerCase();
+    const runtime = executionEngine === 'agentic' ? 'python-langgraph' : 'node';
     return {
       companyName: resolvedCompanyName,
       journeyType: resolvedJourneyType,
+      runtime,
       key: toJourneyKey(resolvedCompanyName, resolvedJourneyType),
     };
   };
@@ -2643,7 +2750,11 @@ export const HomePage = () => {
     const activeServices = Array.isArray(servicesResult?.data?.childServices) ? servicesResult.data.childServices : [];
     const conflictingServices = activeServices.filter((service: any) => {
       const serviceKey = toJourneyKey(String(service.companyName || ''), String(service.journeyType || service.journeyDetail || ''));
-      return serviceKey === identity.key;
+      if (serviceKey !== identity.key) return false;
+      // Same company + journey type running under a different execution engine (manual vs
+      // agentic) is not a real conflict — they use distinct services/ports on the backend.
+      const serviceRuntime = String(service.runtime || 'node').trim().toLowerCase();
+      return serviceRuntime === identity.runtime;
     });
 
     if (conflictingServices.length === 0) {
@@ -2671,6 +2782,7 @@ export const HomePage = () => {
         body: {
           companyName: identity.companyName,
           journeyType: identity.journeyType,
+          runtime: identity.runtime,
           allowRestart: true,
         },
       },
@@ -3023,6 +3135,7 @@ export const HomePage = () => {
           apiProtocol: apiSettings.protocol,
           body: {
             ...normalizedPayload,
+            registerOnly: true,
             userEmail,
             userName,
           },
@@ -3046,8 +3159,11 @@ export const HomePage = () => {
       const journey = data?.journey;
       const jId = journey?.journeyId || data?.journeyId || 'N/A';
       const jCompany = journey?.steps?.[0]?.companyName || data?.companyName || companyName;
-      setGenerationStatus(`✅ Services created successfully! Journey ID: ${jId}`);
-      showToast(`Services generated! Journey: ${jId} • Company: ${jCompany}`, 'success', 6000);
+      const journeyTypeValue = parsedResponse.journey?.journeyType || parsedResponse.journey?.journeyDetail || domain || '';
+      const journeyLabel = `${jCompany} / ${journeyTypeValue || 'journey'}`;
+      trackJourneyCreated('manual', String(jId || ''), journeyLabel, jCompany, journeyTypeValue, Array.isArray(journey?.steps) ? journey.steps.length : undefined);
+      setGenerationStatus(`✅ Journey registered! Journey ID: ${jId}`);
+      showToast(`Journey started: ${jId} • Company: ${jCompany}`, 'success', 6000);
 
       // Build full steps for business flow deployment
       const journeyConfig = parsedResponse.journey || parsedResponse;
@@ -3072,7 +3188,8 @@ export const HomePage = () => {
       }, 'manual');
 
       // Auto-save to My Templates (same as manual path)
-      const autoTemplateName = `${companyName} - ${domain}`;
+      const journeyTypeLabel = journeyConfig.journeyType || parsedResponse.journey?.journeyType || requirements || domain;
+      const autoTemplateName = buildJourneyTemplateName(companyName, journeyTypeLabel);
       const newTemplate: PromptTemplate = {
         id: `template_${Date.now()}`,
         name: autoTemplateName,
@@ -3253,6 +3370,7 @@ export const HomePage = () => {
         apiProtocol: apiSettings.protocol,
         body: {
           ...normalizedPayload,
+          registerOnly: true,
           userEmail,
           userName,
         },
@@ -3275,6 +3393,8 @@ export const HomePage = () => {
       const jObj = data?.journey;
       const jId = jObj?.journeyId || data?.journeyId || 'N/A';
       const jCompany = jObj?.steps?.[0]?.companyName || data?.companyName || companyName;
+      const journeyLabel = `${jCompany} / ${jType}`;
+      trackJourneyCreated('ai-agent', String(jId || ''), journeyLabel, jCompany, jType, Array.isArray(jObj?.steps) ? jObj.steps.length : undefined);
       updateStep(stepIdx, { status: 'done', detail: `Journey: ${jId}` });
       stepIdx++;
 
@@ -3299,7 +3419,7 @@ export const HomePage = () => {
 
       // Auto-save to My Templates
       updateStep(stepIdx, { status: 'running' });
-      const autoTemplateName = `${companyName} - ${jType}`;
+      const autoTemplateName = buildJourneyTemplateName(companyName, jType);
       const newTemplate: PromptTemplate = {
         id: `template_${Date.now()}`,
         name: autoTemplateName,
@@ -3528,6 +3648,7 @@ export const HomePage = () => {
         apiProtocol: apiSettings.protocol,
         body: {
           ...normalizedPayload,
+          registerOnly: true,
           userEmail,
           userName,
         },
@@ -3551,6 +3672,8 @@ export const HomePage = () => {
       const jObj = data?.journey;
       const jId = jObj?.journeyId || data?.journeyId || 'N/A';
       const jCompany = jObj?.steps?.[0]?.companyName || data?.companyName || companyName;
+      const journeyLabel = `${jCompany} / ${jType}`;
+      trackJourneyCreated('pasted-ai', String(jId || ''), journeyLabel, jCompany, jType, Array.isArray(jObj?.steps) ? jObj.steps.length : undefined);
       updateStep(3, { status: 'done', detail: `Journey: ${jId}` });
 
       // Auto-deploy Business Flow
@@ -3569,7 +3692,7 @@ export const HomePage = () => {
 
       // Step 5: Auto-save to My Templates
       updateStep(4, { status: 'running' });
-      const autoTemplateName = `${companyName} - ${jType}`;
+      const autoTemplateName = buildJourneyTemplateName(companyName, jType);
       const newTemplate: PromptTemplate = {
         id: `template_${Date.now()}`,
         name: autoTemplateName,
@@ -5005,9 +5128,38 @@ export const HomePage = () => {
         {/* ════════ SUB-STEP 1: Copy Prompts ════════ */}
         {step2Phase === 'prompts' && (
           <div>
-            <Paragraph style={{ fontSize: 13, marginBottom: 16, lineHeight: 1.6 }}>
+            <Paragraph style={{ fontSize: 13, marginBottom: 12, lineHeight: 1.6 }}>
               Copy each prompt below into an <Strong>external AI assistant</Strong> (e.g. ChatGPT, Gemini, or Microsoft Copilot — <em>not</em> Dynatrace Copilot). Run Prompt 1 first, then Prompt 2 in the <Strong>same conversation</Strong>.
               {ghCopilotConfigured && <> Or use <Strong>✨ Generate with AI</Strong> to run them directly using your GitHub Copilot subscription.</>}
+            </Paragraph>
+
+            <div style={{ display: 'flex', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+              {(['manual', 'agentic'] as const).map((mode) => {
+                const isActive = journeyPromptMode === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setJourneyPromptMode(mode)}
+                    style={{
+                      border: '1px solid ' + (isActive ? '#6c2c9c' : 'rgba(255,255,255,0.15)'),
+                      borderRadius: 999,
+                      background: isActive ? 'linear-gradient(135deg, rgba(108,44,156,0.22), rgba(0,212,255,0.18))' : 'rgba(255,255,255,0.03)',
+                      color: '#fff',
+                      padding: '8px 14px',
+                      cursor: 'pointer',
+                      fontWeight: 700,
+                      fontSize: 12,
+                      textTransform: 'capitalize',
+                    }}
+                  >
+                    {mode === 'manual' ? 'Manual Node.js' : 'Agentic AI (Ollama)'}
+                  </button>
+                );
+              })}
+            </div>
+            <Paragraph style={{ fontSize: 11, marginBottom: 16, opacity: 0.8, lineHeight: 1.5 }}>
+              <Strong>Manual Node.js</Strong> = longer, explicit service orchestration executed by the app runtime and traced in Dynatrace. <Strong>Agentic AI (Ollama)</Strong> = compact AI-led flow for generation and decisioning, while the resulting journey still runs through the same JSON contract and emits the same observable business events and service traces.
             </Paragraph>
 
             {/* GitHub Copilot not configured banner */}
@@ -6831,7 +6983,7 @@ export const HomePage = () => {
                   </div>
                 </Flex>
                 <Flex alignItems="center" gap={8}>
-                  <button onClick={() => { loadJourneysData(); loadDormantServices(); }} disabled={isLoadingJourneys} style={{ background: 'rgba(255,255,255,0.2)', border: '1px solid rgba(255,255,255,0.3)', color: 'white', borderRadius: 6, padding: '4px 12px', fontSize: 12, cursor: 'pointer' }}>🔄 Refresh</button>
+                  <button onClick={() => { loadJourneysData(); }} disabled={isLoadingJourneys} style={{ background: 'rgba(255,255,255,0.2)', border: '1px solid rgba(255,255,255,0.3)', color: 'white', borderRadius: 6, padding: '4px 12px', fontSize: 12, cursor: 'pointer' }}>🔄 Refresh</button>
                   <button onClick={() => setShowJourneysModal(false)} style={{ background: 'none', border: 'none', color: 'white', fontSize: 20, cursor: 'pointer', padding: 4 }}>✕</button>
                 </Flex>
               </Flex>
@@ -6892,8 +7044,10 @@ export const HomePage = () => {
                       return chunks;
                     };
 
+                    // Only show services that are actively running in this view.
+                    // Dormant services have their own section at the bottom of the page.
                     const byCompanyAndType: Record<string, Record<string, RunningService[]>> = {};
-                    journeysData.forEach((s) => {
+                    journeysData.filter(s => s.running === true).forEach((s) => {
                       const company = s.companyName || 'Unknown';
                       const jType = s.journeyType || s.journeyDetail || 'Unknown';
                       if (!byCompanyAndType[company]) byCompanyAndType[company] = {};
@@ -7030,6 +7184,9 @@ export const HomePage = () => {
                                       <Flex key={s.pid} alignItems="center" gap={6} style={{ padding: '5px 12px', borderRadius: 6, background: s.running ? 'rgba(115,190,40,0.06)' : 'rgba(220,50,47,0.06)', whiteSpace: 'nowrap' }}>
                                         <span style={{ fontSize: 8, color: s.running ? Colors.Theme.Success['70'] : '#dc322f' }}>●</span>
                                         <span style={{ fontSize: 12 }}>{s.baseServiceName || s.service}</span>
+                                        <span style={{ fontSize: 9, padding: '1px 5px', borderRadius: 999, background: s.running ? 'rgba(115,190,40,0.12)' : 'rgba(220,50,47,0.12)', color: s.running ? Colors.Theme.Success['70'] : '#dc322f', textTransform: 'uppercase', fontWeight: 700, letterSpacing: 0.4 }}>
+                                          {s.running ? 'running' : 'dormant'}
+                                        </span>
                                         {s.serviceVersion && (
                                           <span style={{ fontSize: 9, padding: '1px 4px', borderRadius: 3, background: 'rgba(115,190,40,0.12)', color: Colors.Theme.Success['70'], fontFamily: 'monospace', fontWeight: 600 }}>
                                             v{s.serviceVersion}.0.0
@@ -7140,69 +7297,93 @@ export const HomePage = () => {
 
               {/* ── Dormant Services Section ── */}
               <div style={{ marginTop: 24, borderTop: `1px solid ${Colors.Border.Neutral.Default}`, paddingTop: 20 }}>
-                <Flex alignItems="center" justifyContent="space-between" style={{ marginBottom: 12 }}>
-                  <Flex alignItems="center" gap={8}>
-                    <span style={{ fontSize: 18 }}>💤</span>
-                    <Strong style={{ fontSize: 14 }}>Dormant Services</Strong>
-                    <span style={{ fontSize: 12, opacity: 0.5 }}>({dormantServices.length})</span>
-                  </Flex>
-                  {dormantServices.length > 0 && (
-                    <Button onClick={() => setShowDormantWarning('all')} disabled={isClearingDormant} style={{ fontSize: 12, padding: '4px 14px', background: 'rgba(220,160,0,0.12)', color: '#b58900' }}>
-                      {isClearingDormant ? '🧹 Clearing...' : '🧹 Clear All Dormant'}
-                    </Button>
-                  )}
-                </Flex>
+                {(() => {
+                  const dormant = journeysData.filter(s => s.running !== true);
+                  const byCompanyJourney: Record<string, Record<string, RunningService[]>> = {};
+                  dormant.forEach(s => {
+                    const co = s.companyName || 'Unknown';
+                    const jt = s.journeyType || s.journeyDetail || 'Unknown';
+                    if (!byCompanyJourney[co]) byCompanyJourney[co] = {};
+                    if (!byCompanyJourney[co][jt]) byCompanyJourney[co][jt] = [];
+                    byCompanyJourney[co][jt].push(s);
+                  });
+                  const companyEntries = Object.entries(byCompanyJourney);
+                  return (
+                    <>
+                      <Flex alignItems="center" justifyContent="space-between" style={{ marginBottom: 12 }}>
+                        <Flex alignItems="center" gap={8}>
+                          <span style={{ fontSize: 18 }}>💤</span>
+                          <Strong style={{ fontSize: 14 }}>Dormant Services</Strong>
+                          <span style={{ fontSize: 12, opacity: 0.5 }}>({dormant.length})</span>
+                        </Flex>
+                        {dormant.length > 0 && (
+                          <Button onClick={() => setShowDormantWarning('all')} disabled={isClearingDormant} style={{ fontSize: 12, padding: '4px 14px', background: 'rgba(220,160,0,0.12)', color: '#b58900' }}>
+                            {isClearingDormant ? '🧹 Clearing...' : '🧹 Clear All Dormant'}
+                          </Button>
+                        )}
+                      </Flex>
 
-                {isLoadingDormant ? (
-                  <Flex justifyContent="center" style={{ padding: 16 }}><span style={{ fontSize: 20 }}>⏳</span></Flex>
-                ) : dormantServices.length === 0 ? (
-                  <div style={{ textAlign: 'center', padding: 16, opacity: 0.5, fontSize: 13 }}>
-                    No dormant services. Services that are stopped will appear here for quick restart.
-                  </div>
-                ) : (
-                  <>
-                    {(() => {
-                      const groups: Record<string, any[]> = {};
-                      dormantServices.forEach((s: any) => {
-                        const company = s.companyName || 'Unknown';
-                        if (!groups[company]) groups[company] = [];
-                        groups[company].push(s);
-                      });
-                      return Object.entries(groups).map(([company, services]) => (
-                        <div key={`dormant-${company}`} style={{ marginBottom: 12, border: `1px dashed rgba(181,137,0,0.4)`, borderRadius: 10, overflow: 'hidden' }}>
-                          <div style={{ padding: '8px 14px', background: 'rgba(181,137,0,0.06)', borderBottom: `1px dashed rgba(181,137,0,0.3)` }}>
-                            <Flex alignItems="center" justifyContent="space-between">
+                      {dormant.length === 0 ? (
+                        <div style={{ textAlign: 'center', padding: 16, opacity: 0.5, fontSize: 13 }}>
+                          No dormant services. Services that are stopped will appear here.
+                        </div>
+                      ) : (
+                        companyEntries.map(([company, journeyMap]) => (
+                          <div key={`dco-${company}`} style={{ marginBottom: 12, border: '1px dashed rgba(181,137,0,0.35)', borderRadius: 10, overflow: 'hidden' }}>
+                            {/* Company header */}
+                            <Flex alignItems="center" justifyContent="space-between" style={{ padding: '8px 14px', background: 'rgba(181,137,0,0.06)' }}>
                               <Flex alignItems="center" gap={8}>
-                                <span style={{ fontSize: 14 }}>💤</span>
+                                <span style={{ fontSize: 14 }}>🏢</span>
                                 <Strong style={{ fontSize: 13 }}>{company}</Strong>
-                                <span style={{ fontSize: 11, opacity: 0.5 }}>({services.length} dormant)</span>
+                                <span style={{ fontSize: 11, opacity: 0.5 }}>({Object.values(journeyMap).flat().length} dormant)</span>
                               </Flex>
                               <Button onClick={() => setShowDormantWarning(company)} disabled={clearingDormantCompany === company} style={{ fontSize: 10, padding: '2px 8px', background: 'rgba(220,160,0,0.1)', color: '#b58900' }}>
                                 {clearingDormantCompany === company ? '⏳...' : '🧹 Clear'}
                               </Button>
                             </Flex>
+
+                            {/* Journey dropdowns */}
+                            <div style={{ padding: '6px 10px' }}>
+                              {Object.entries(journeyMap).map(([journeyType, svcs]) => {
+                                const groupKey = `${company}::${journeyType}`;
+                                const isOpen = expandedDormantGroups.has(groupKey);
+                                return (
+                                  <div key={groupKey} style={{ marginBottom: 4 }}>
+                                    <button
+                                      onClick={() => setExpandedDormantGroups(prev => {
+                                        const next = new Set(prev);
+                                        if (next.has(groupKey)) next.delete(groupKey); else next.add(groupKey);
+                                        return next;
+                                      })}
+                                      style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', borderRadius: 6, background: 'rgba(181,137,0,0.06)', border: '1px solid rgba(181,137,0,0.2)', cursor: 'pointer', textAlign: 'left' }}
+                                    >
+                                      <span style={{ fontSize: 10, color: '#b58900', transform: isOpen ? 'rotate(90deg)' : 'none', display: 'inline-block', transition: 'transform 0.15s' }}>▶</span>
+                                      <span style={{ fontSize: 12, fontWeight: 600, flex: 1 }}>{journeyType}</span>
+                                      <span style={{ fontSize: 11, opacity: 0.5 }}>{svcs.length} service{svcs.length !== 1 ? 's' : ''}</span>
+                                    </button>
+                                    {isOpen && (
+                                      <div style={{ padding: '4px 10px 4px 28px', borderLeft: '2px solid rgba(181,137,0,0.2)', marginLeft: 14, marginTop: 2 }}>
+                                        {svcs.map((s, idx) => (
+                                          <Flex key={idx} alignItems="center" justifyContent="space-between" style={{ padding: '4px 6px', borderRadius: 4, marginBottom: 2, background: 'rgba(181,137,0,0.04)' }}>
+                                            <Flex alignItems="center" gap={6}>
+                                              <span style={{ fontSize: 9, color: '#b58900' }}>○</span>
+                                              <span style={{ fontSize: 12 }}>{s.baseServiceName || s.service || s.stepName}</span>
+                                            </Flex>
+                                            <span style={{ fontSize: 10, opacity: 0.4, fontFamily: 'monospace' }}>:{(s as any).previousPort || s.port || '?'}</span>
+                                          </Flex>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
                           </div>
-                          <div style={{ padding: 10 }}>
-                            {services.map((s: any, idx: number) => (
-                              <Flex key={idx} alignItems="center" justifyContent="space-between" style={{ padding: '5px 8px', borderRadius: 6, marginBottom: 3, background: 'rgba(181,137,0,0.04)' }}>
-                                <Flex alignItems="center" gap={8}>
-                                  <span style={{ fontSize: 10, color: '#b58900' }}>○</span>
-                                  <span style={{ fontSize: 12 }}>{s.baseServiceName || s.serviceName}</span>
-                                  {s.serviceVersion && (
-                                    <span style={{ fontSize: 9, padding: '1px 4px', borderRadius: 3, background: 'rgba(181,137,0,0.1)', color: '#b58900', fontFamily: 'monospace' }}>
-                                      v{s.serviceVersion}
-                                    </span>
-                                  )}
-                                </Flex>
-                                <span style={{ fontSize: 10, opacity: 0.4, fontFamily: 'monospace' }}>port {s.previousPort}</span>
-                              </Flex>
-                            ))}
-                          </div>
-                        </div>
-                      ));
-                    })()}
-                  </>
-                )}
+                        ))
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
           </div>
@@ -7281,7 +7462,7 @@ export const HomePage = () => {
                   </div>
                 </Flex>
                 <Flex alignItems="center" gap={8}>
-                  <button onClick={loadChaosData} disabled={isLoadingChaos} style={{ background: 'rgba(255,255,255,0.15)', border: '1px solid rgba(255,255,255,0.3)', color: 'white', borderRadius: 6, padding: '4px 12px', cursor: 'pointer', fontSize: 12 }}>
+                  <button onClick={() => Promise.all([loadChaosData(), loadRunningServices()])} disabled={isLoadingChaos || isLoadingServices} style={{ background: 'rgba(255,255,255,0.15)', border: '1px solid rgba(255,255,255,0.3)', color: 'white', borderRadius: 6, padding: '4px 12px', cursor: 'pointer', fontSize: 12 }}>
                     {isLoadingChaos ? '⏳' : '🔄'} Refresh
                   </button>
                   <button onClick={() => setShowChaosModal(false)} style={{ background: 'none', border: 'none', color: 'white', fontSize: 20, cursor: 'pointer', padding: 4 }}>✕</button>

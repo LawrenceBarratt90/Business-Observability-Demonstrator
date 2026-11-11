@@ -1,5 +1,7 @@
 # Business Observability Demonstrator — Quick Start (Plain English)
 
+> **Legacy guide:** this documents the old host-based deployment. For the current Internal repository and pooled container runtime, use the root [README](../../README.md) and `./bizobs install`. Do not run the bundled `deploy.sh` on a migrated production host.
+
 This is the simple version. If you want the full technical reference, see the main README.md.
 
 ---

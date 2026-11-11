@@ -36,6 +36,115 @@ interface VerticalSolution {
   kpis: string[];
 }
 
+const VERTICAL_OPTIMIZATION_TARGETS: Record<string, string[]> = {
+  healthcare: ['Patient intake and triage', 'Clinical decision support accuracy', 'Care coordination and handoffs', 'Prior authorization turnaround', 'Discharge and follow-up adherence', 'Provider scheduling and capacity planning'],
+  pharma: ['Trial site activation speed', 'Patient recruitment and retention', 'Protocol deviation detection', 'Regulatory submission readiness', 'Batch release and quality review', 'Pharmacovigilance signal triage'],
+  'retail-banking': ['Digital account opening conversion', 'Loan origination cycle time', 'Fraud detection precision and recall', 'Collections and delinquency workflows', 'Contact center containment rates', 'KYC and AML operations'],
+  insurance: ['Underwriting decision turnaround', 'First notice of loss intake', 'Claims adjudication and settlement', 'Fraud investigation queue quality', 'Renewal retention and lapse prevention', 'Broker and agency onboarding'],
+  retail: ['Product discovery and search relevance', 'Cart to checkout conversion', 'Returns and refund cycle time', 'Inventory availability by channel', 'Promotion redemption effectiveness', 'Customer service deflection'],
+  telecoms: ['Order to activation lead time', 'Outage detection and restoration', 'Network fault triage and dispatch', 'Churn prediction and save actions', 'Billing dispute resolution', 'Field service scheduling'],
+  airlines: ['Booking funnel conversion', 'Disruption recovery and rebooking', 'Check-in and boarding throughput', 'Ancillary offer effectiveness', 'Baggage exception handling', 'Turnaround and gate utilization'],
+  automotive: ['Lead to quote conversion', 'Vehicle configurator completion', 'Production schedule adherence', 'Warranty claim processing', 'Service booking and bay utilization', 'Parts supply continuity'],
+  education: ['Enrollment yield optimization', 'Course registration success', 'Student retention interventions', 'Advising response time', 'Financial aid disbursement timing', 'Learning platform engagement'],
+  energy: ['Demand forecast accuracy', 'Outage restoration performance', 'Asset maintenance prioritization', 'Meter to cash cycle time', 'Work order dispatch efficiency', 'Regulatory reporting completeness'],
+  logistics: ['Route planning and execution', 'ETA prediction and exception handling', 'Warehouse pick-pack throughput', 'Carrier allocation effectiveness', 'Dock and appointment utilization', 'Proof of delivery cycle time'],
+  government: ['Citizen service request completion', 'Benefits eligibility processing', 'Permit and license turnaround', 'Case management backlog reduction', 'Cross-agency data exchange quality', 'Compliance and audit readiness'],
+  hospitality: ['Direct booking conversion', 'Check-in and check-out friction', 'Housekeeping turnaround time', 'Guest incident resolution speed', 'Upsell and cross-sell effectiveness', 'Loyalty engagement and retention'],
+  'food-bev': ['Order to serve time', 'Kitchen throughput and ticket flow', 'Inventory and waste control', 'Reservation and seating utilization', 'Delivery handoff quality', 'Loyalty and repeat purchase uplift'],
+  gaming: ['Player onboarding completion', 'Matchmaking quality and latency', 'Live ops event participation', 'In-game purchase conversion', 'Churn risk intervention', 'Cheat and abuse detection workflows'],
+  manufacturing: ['Production line throughput', 'Planned vs unplanned downtime', 'Quality escape prevention', 'Supplier risk and lead-time visibility', 'Maintenance planning effectiveness', 'Scrap and rework reduction'],
+  'real-estate': ['Lead qualification to viewing', 'Offer to close timeline', 'Tenant onboarding and move-in', 'Maintenance request SLA compliance', 'Rent collection and arrears control', 'Portfolio occupancy optimization'],
+  wealth: ['Onboarding and suitability checks', 'Portfolio rebalancing timeliness', 'Advisory interaction quality', 'Trade exception management', 'Client retention and wallet share', 'Regulatory surveillance and reporting'],
+  legal: ['Matter intake and triage', 'Document review and clause risk', 'Case milestone predictability', 'Billing realization and utilization', 'Conflict check turnaround', 'Knowledge retrieval efficiency'],
+  'media-entertainment': ['Content discovery relevance', 'Subscription conversion and retention', 'Ad insertion and fill rates', 'Streaming startup and rebuffer reduction', 'Rights and window compliance', 'Audience engagement depth'],
+  agriculture: ['Planting and harvest planning', 'Yield prediction accuracy', 'Irrigation and input optimization', 'Equipment uptime and maintenance', 'Supply chain cold-chain integrity', 'Commodity pricing decision support'],
+  construction: ['Bid to award conversion', 'Project schedule variance control', 'Change order processing speed', 'Safety incident prevention workflows', 'Procurement and materials availability', 'Subcontractor coordination quality'],
+  defence: ['Mission planning cycle time', 'Asset readiness and sustainment', 'Supply and logistics resilience', 'Incident command coordination', 'Secure communications reliability', 'Compliance and accreditation evidence'],
+  mining: ['Ore extraction throughput', 'Fleet dispatch and route efficiency', 'Equipment health and downtime', 'Safety hazard detection and response', 'Energy and water intensity control', 'Grade control and recovery optimization'],
+  shipping: ['Vessel schedule adherence', 'Port turnaround and berth utilization', 'Container tracking and exception handling', 'Customs and documentation processing', 'Fuel and route optimization', 'Claims and demurrage reduction'],
+  fashion: ['Trend detection to assortment speed', 'Product launch cycle time', 'Size and fit return reduction', 'Inventory allocation by channel', 'Markdown and sell-through optimization', 'Influencer and campaign ROI tracking'],
+  sports: ['Ticketing conversion and yield', 'Venue operations and crowd flow', 'Merchandise conversion', 'Fan engagement and loyalty growth', 'Broadcast and event reliability', 'Sponsorship activation effectiveness'],
+  advertising: ['Campaign planning to launch speed', 'Creative performance iteration', 'Audience targeting precision', 'Attribution and incrementality confidence', 'Budget pacing and overspend prevention', 'Brand safety and fraud controls'],
+  'hr-workforce': ['Candidate funnel conversion', 'Time to hire and quality of hire', 'Onboarding completion rates', 'Workforce scheduling alignment', 'Learning and certification completion', 'Employee attrition risk mitigation'],
+  nonprofit: ['Donor acquisition and retention', 'Campaign conversion efficiency', 'Volunteer recruitment and scheduling', 'Grant application throughput', 'Program impact measurement quality', 'Compliance and stewardship reporting'],
+  payments: ['Authorization and approval rates', 'False decline reduction', 'Chargeback and dispute cycle time', 'Settlement and reconciliation speed', 'Fraud operations effectiveness', 'Merchant onboarding and activation'],
+  cybersecurity: ['Threat detection to containment', 'Alert triage and prioritization', 'Vulnerability remediation lead time', 'Identity and access governance', 'Incident response playbook execution', 'Third-party risk monitoring'],
+  rail: ['Timetable adherence and punctuality', 'Dispatch and signaling coordination', 'Asset maintenance planning', 'Passenger information timeliness', 'Crew rostering efficiency', 'Ticketing and station throughput'],
+  ridehailing: ['Rider request to match speed', 'Driver supply and positioning', 'ETA and arrival accuracy', 'Surge fairness and marketplace balance', 'Safety incident escalation', 'Fraud and abuse prevention'],
+  'ev-charging': ['Station uptime and availability', 'Session start success rates', 'Queue wait time reduction', 'Load balancing and peak management', 'Billing and tariff accuracy', 'Field maintenance dispatch efficiency'],
+  'smart-cities': ['Traffic signal optimization', 'Public transit coordination', 'Incident detection and response', 'Energy and lighting efficiency', 'Citizen issue resolution speed', 'Environmental monitoring workflows'],
+  semiconductors: ['Yield and defect density control', 'Fab cycle time reduction', 'Tool utilization and downtime', 'Process excursion detection', 'Supplier quality and lead-time risk', 'Energy and water optimization'],
+  chemical: ['Batch quality consistency', 'Plant safety monitoring and response', 'Production planning and sequencing', 'Regulatory and SDS compliance', 'Feedstock and energy optimization', 'Maintenance and turnaround execution'],
+  water: ['Leak detection and non-revenue water', 'Treatment process stability', 'Pump and network energy efficiency', 'Service interruption response', 'Sampling and compliance reporting', 'Work order and field dispatch quality'],
+  consulting: ['Pipeline to proposal conversion', 'Staffing and utilization accuracy', 'Project margin and scope control', 'Delivery milestone predictability', 'Knowledge reuse and accelerators', 'Client satisfaction and renewal signals'],
+  datacentres: ['Capacity planning and headroom', 'Power and cooling efficiency', 'Incident response and MTTR', 'Change success and rollback rates', 'Workload placement optimization', 'SLA and uptime compliance'],
+  robotics: ['Task success and cycle time', 'Fleet orchestration reliability', 'Perception and navigation accuracy', 'Safety zone and intervention events', 'Battery and charging optimization', 'Remote ops and exception handling'],
+  'social-media': ['Feed relevance and session depth', 'Creator growth and retention', 'Ad monetization efficiency', 'Content moderation throughput', 'Trust and safety incident handling', 'Notification and re-engagement quality'],
+  marketplaces: ['Buyer to seller match quality', 'Listing activation and quality', 'Checkout and payment completion', 'Fulfillment reliability and SLA adherence', 'Dispute and refund cycle time', 'Fraud and fake listing detection'],
+  publishing: ['Subscriber conversion and retention', 'Content production throughput', 'Paywall and meter optimization', 'Ad yield and viewability quality', 'Editorial workflow cycle time', 'Audience engagement and recirculation'],
+  music: ['Stream start and playback stability', 'Recommendation relevance quality', 'Subscription conversion and churn', 'Rights and royalty processing', 'Creator monetization workflows', 'Playlist engagement and discovery'],
+  accounting: ['Invoice to cash acceleration', 'Close cycle duration', 'Expense and approval workflow speed', 'Audit evidence readiness', 'Tax filing accuracy and timeliness', 'Collections and dispute management'],
+  esg: ['Emissions data collection quality', 'Supplier ESG attestation completion', 'Target tracking and variance alerts', 'Regulatory disclosure readiness', 'Energy and waste reduction programs', 'Governance and policy adherence'],
+  waste: ['Route optimization and pickup adherence', 'Contamination detection and sorting', 'Asset uptime and fleet maintenance', 'Landfill diversion and recycling yield', 'Customer request resolution speed', 'Safety and compliance workflow quality'],
+  'food-delivery': ['Order acceptance and prep timing', 'Dispatch and courier assignment', 'Delivery ETA accuracy', 'Order accuracy and remake rates', 'Customer support containment', 'Restaurant partner performance'],
+  lottery: ['Ticket sales conversion', 'Draw operations integrity', 'Retail terminal uptime', 'Fraud and anomaly monitoring', 'Claim validation and payout timing', 'Responsible gaming controls'],
+  beauty: ['Consultation to purchase conversion', 'Appointment scheduling efficiency', 'Inventory and replenishment accuracy', 'Return and product dissatisfaction reduction', 'Loyalty program engagement', 'Campaign and launch performance'],
+  veterinary: ['Appointment access and no-show reduction', 'Clinical triage and case throughput', 'Lab and imaging turnaround', 'Inventory and pharmacy control', 'Billing and claims processing', 'Client communication follow-up quality'],
+  fitness: ['Trial to membership conversion', 'Class booking utilization', 'Trainer schedule optimization', 'Member retention risk reduction', 'Equipment uptime and maintenance', 'Digital engagement and challenge participation'],
+  space: ['Mission planning and uplink scheduling', 'Ground station utilization', 'Downlink success and latency', 'Payload health anomaly detection', 'Orbit operations efficiency', 'Data product delivery timeliness'],
+};
+
+const TARGETS_PER_VERTICAL = 8;
+
+const OPTIMIZATION_TARGET_EXTENSIONS = [
+  '{industry} service quality assurance',
+  '{industry} workflow automation coverage',
+  '{industry} exception handling efficiency',
+  '{industry} cost-to-serve optimization',
+  '{industry} data quality and decision confidence',
+  '{industry} partner SLA performance',
+  '{industry} compliance readiness and controls',
+  '{industry} operational resilience and recovery',
+];
+
+const normalizeOptimizationTargets = (targets: string[], industry: string): string[] => {
+  const normalized = [...new Set(targets.map(t => t.trim()).filter(Boolean))];
+
+  if (normalized.length >= TARGETS_PER_VERTICAL) {
+    return normalized.slice(0, TARGETS_PER_VERTICAL);
+  }
+
+  const extensions = OPTIMIZATION_TARGET_EXTENSIONS.map(item => item.replace('{industry}', industry));
+  for (const target of extensions) {
+    if (normalized.length >= TARGETS_PER_VERTICAL) break;
+    if (!normalized.includes(target)) {
+      normalized.push(target);
+    }
+  }
+
+  while (normalized.length < TARGETS_PER_VERTICAL) {
+    normalized.push(`${industry} operational optimization focus ${normalized.length + 1}`);
+  }
+
+  return normalized;
+};
+
+const getOptimizationTargetsForSolution = (solution: VerticalSolution): string[] => {
+  const targets = VERTICAL_OPTIMIZATION_TARGETS[solution.id];
+  if (targets && targets.length > 0) {
+    return normalizeOptimizationTargets(targets, solution.industry);
+  }
+
+  return normalizeOptimizationTargets([
+    `${solution.industry} customer onboarding and activation`,
+    `${solution.industry} service delivery reliability`,
+    `${solution.industry} revenue and billing operations`,
+    `${solution.industry} risk, compliance, and controls`,
+    `${solution.industry} partner and ecosystem performance`,
+    `${solution.industry} incident response and resolution`,
+  ], solution.industry);
+};
+
 // ── Vertical Solutions Data ────────────────────────────────
 const SOLUTIONS: VerticalSolution[] = [
   {
@@ -43,7 +152,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🏥',
     industry: 'Healthcare & Life Sciences',
     color: '#e74c3c',
-    tagline: 'Prove AI is improving patient outcomes — not just generating cost',
+    tagline: 'Patient outcomes depend on clinical workflows that work — and on knowing instantly when they don\'t',
     description: 'Healthcare is pouring investment into AI — clinical decision support, AI triage, predictive readmission models, ambient clinical documentation, and AI-powered imaging. But without observability into these AI systems, organizations cannot prove ROI, detect silent failures, or satisfy regulatory scrutiny. Dynatrace makes AI performance and patient impact measurable.',
     painPoints: [
       'AI clinical decision support tools add latency to Epic/Cerner workflows but nobody measures whether they actually reduce misdiagnosis rates',
@@ -151,7 +260,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '💊',
     industry: 'Pharmaceuticals & Life Sciences',
     color: '#8e44ad',
-    tagline: 'Prove AI accelerates drug development — not just adds complexity',
+    tagline: 'Drug development timelines and compliance risk sit inside complex digital pipelines that need visibility',
     description: 'Pharma is investing billions in AI — from AI-powered drug discovery and molecule design to AI clinical trial optimization, real-world evidence mining, and AI pharmacovigilance. But without observability, these AI investments are opaque. Dynatrace lets pharma organizations and partners prove that AI is measurably accelerating timelines, improving trial outcomes, and reducing costs.',
     painPoints: [
       'AI drug discovery platforms (Schrödinger, Recursion) run expensive GPU-intensive simulations with no visibility into cost-per-prediction or model accuracy trends',
@@ -261,7 +370,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🏦',
     industry: 'Retail Banking',
     color: '#2980b9',
-    tagline: 'Prove AI is driving revenue and reducing risk — not just hype',
+    tagline: 'Revenue, regulatory standing, and customer trust all live in the speed and accuracy of financial services',
     description: 'Banks are deploying AI across every channel — AI-powered fraud detection, AI credit decisioning, conversational banking chatbots, AI-driven personalization, and robo-advisory. But most cannot prove whether these AI systems are actually reducing fraud losses, accelerating approvals, or improving customer lifetime value. Dynatrace closes the measurement gap.',
     painPoints: [
       'AI fraud detection blocks legitimate transactions (false positives) causing customer friction and churn, but nobody quantifies the revenue impact',
@@ -369,7 +478,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🛡️',
     industry: 'Retail Insurance',
     color: '#16a085',
-    tagline: 'Prove AI is reducing loss ratios and costs — not just automating paperwork',
+    tagline: 'Combined ratios improve when claims, underwriting, and fraud decisions are fast, accurate, and measurable',
     description: 'Insurers are investing heavily in AI — automated claims adjudication, AI underwriting, predictive fraud detection, AI customer service, and telematics-based pricing. But without observability, these AI investments are opaque. Dynatrace proves whether AI is actually reducing combined ratios, detecting fraud, and improving customer retention.',
     painPoints: [
       'AI claims adjudication auto-approves or denies incorrectly — nobody measures accuracy until quarterly loss ratio reviews reveal problems',
@@ -476,7 +585,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🛒',
     industry: 'E-commerce & Retail',
     color: '#e67e22',
-    tagline: 'Prove the ROI of AI investments across the digital storefront',
+    tagline: 'Every second of friction between product discovery and purchase has a measurable revenue cost',
     description: 'Retailers are investing heavily in AI — personalization engines, AI-powered search, dynamic pricing, chatbots, and fraud detection. But without observability, these AI investments are a black box. Dynatrace provides the end-to-end visibility needed to demonstrate that AI is actually improving conversion, revenue, and customer experience — and to pinpoint when it isn\'t.',
     painPoints: [
       'AI recommendation engines degrade silently — latency spikes reduce click-through but nobody notices until weekly reports',
@@ -643,7 +752,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '📡',
     industry: 'Telecommunications',
     color: '#3498db',
-    tagline: 'Prove AI is reducing churn and costs — not just adding network complexity',
+    tagline: 'Network reliability and customer experience are inseparable — and both demand real-time visibility',
     description: 'Telcos are deploying AI across every domain — AI-powered network optimization, predictive churn, AI customer service, intelligent provisioning, and AI fraud detection. But proving that these AI investments reduce OPEX, lower churn, and improve ARPU remains elusive. Dynatrace connects AI system performance to business outcomes.',
     painPoints: [
       'AI network optimization makes changes to 5G parameters but nobody measures whether it actually improved subscriber experience or just reduced alarm noise',
@@ -748,7 +857,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '✈️',
     industry: 'Airlines & Aviation',
     color: '#1abc9c',
-    tagline: 'Prove AI is improving operations and revenue — not just adding IT complexity',
+    tagline: 'Yield, punctuality, and passenger loyalty depend on hundreds of operational decisions flowing correctly',
     description: 'Airlines are deploying AI across every touchpoint — AI dynamic pricing, AI disruption management, conversational AI for rebooking, AI-powered ancillary revenue optimization, and predictive maintenance. But proving that AI actually increases yield, reduces IRROPS costs, and improves NPS is a major gap. Dynatrace connects AI system performance to airline business outcomes.',
     painPoints: [
       'AI dynamic pricing adjusts fares millions of times daily but revenue management can\'t prove whether AI yield optimization outperforms analyst-set prices',
@@ -852,7 +961,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🚗',
     industry: 'Automotive & Mobility',
     color: '#34495e',
-    tagline: 'Prove AI is driving revenue and safety — not just generating data',
+    tagline: 'Vehicle sales, production efficiency, and owner lifetime value are all driven by digital precision',
     description: 'Automotive is investing heavily in AI — AI-powered vehicle configurators, predictive maintenance, autonomous driving systems, AI demand forecasting, and AI customer lifecycle management. But OEMs and dealers struggle to prove these AI investments improve margins, reduce warranty costs, and enhance ownership experience. Dynatrace connects AI system performance to automotive business outcomes.',
     painPoints: [
       'AI vehicle configurators recommend builds that maximize margin but recommendation quality degrades silently when inventory data feeds lag — nobody measures lost revenue from stale AI',
@@ -956,7 +1065,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🎓',
     industry: 'Education & Learning',
     color: '#9b59b6',
-    tagline: 'Prove AI is improving student outcomes — not just adding tech spend',
+    tagline: 'Enrollment, retention, and learning outcomes are shaped by digital moments that often go unmeasured',
     description: 'Higher education is investing in AI across the student lifecycle — AI-powered adaptive learning, AI enrollment optimization, AI academic advising, AI plagiarism detection, and AI-driven student success prediction. But institutions struggle to prove these AI investments actually improve retention, graduation rates, and learning outcomes. Dynatrace connects AI system performance to student success metrics.',
     painPoints: [
       'AI adaptive learning platforms personalize content but nobody measures whether AI-adapted paths actually improve exam scores vs standard coursework',
@@ -1060,7 +1169,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '⚡',
     industry: 'Energy & Utilities',
     color: '#f39c12',
-    tagline: 'Prove AI is optimizing the grid — not just generating dashboards',
+    tagline: 'Grid reliability, regulatory compliance, and cost control all converge in operational data',
     description: 'Utilities are deploying AI across operations — AI grid optimization, predictive equipment maintenance, AI demand forecasting, AI outage management, and AI customer engagement. But proving that AI actually reduces outage duration, improves grid reliability, and lowers operational costs requires observability into AI system performance and business outcomes. Dynatrace bridges that gap.',
     painPoints: [
       'AI grid optimization adjusts load balancing and switching but nobody measures whether AI decisions actually reduce SAIDI/SAIFI metrics vs operator decisions',
@@ -1164,7 +1273,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🚛',
     industry: 'Logistics & Supply Chain',
     color: '#d35400',
-    tagline: 'Prove AI is optimizing logistics — not just generating predictions nobody uses',
+    tagline: 'Every delay, misroute, and inventory gap compounds across the supply chain — and most are preventable',
     description: 'Logistics companies are investing in AI across the supply chain — AI route optimization, predictive ETAs, AI demand planning, autonomous warehouse robotics, and AI last-mile delivery. But proving that AI actually reduces transportation costs, improves on-time delivery, and increases warehouse throughput requires observability into AI system performance. Dynatrace connects AI decisions to supply chain business outcomes.',
     painPoints: [
       'AI route optimization recommends paths but drivers override 30%+ of AI suggestions — nobody measures whether AI or driver decisions result in better outcomes',
@@ -1268,7 +1377,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🏛️',
     industry: 'Government & Public Sector',
     color: '#2c3e50',
-    tagline: 'AI-powered citizen services — observable, accountable, trusted',
+    tagline: 'Citizen trust is earned when services work — and lost quietly and quickly when they don\'t',
     description: 'Governments are deploying AI chatbots for citizen self-service, AI fraud detection in benefits and tax, and AI-driven case triage to reduce backlogs. When these AI systems fail silently — hallucinating tax guidance, misclassifying benefits claims, or routing cases incorrectly — public trust erodes and vulnerable citizens suffer. Dynatrace provides the observability layer that ensures AI citizen services are accurate, fair, and auditable.',
     painPoints: [
       'AI chatbots providing incorrect tax or benefits guidance to citizens without detection',
@@ -1373,7 +1482,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🏨',
     industry: 'Hospitality & Travel',
     color: '#e91e63',
-    tagline: 'AI-driven guest experiences — personalized, profitable, observable',
+    tagline: 'Guest loyalty is built on experiences that flow seamlessly from search to stay to return visit',
     description: 'Hotels and travel companies are deploying AI for dynamic pricing, personalized guest recommendations, AI concierge chatbots, and predictive demand forecasting. When AI pricing engines set rates incorrectly, AI recommendations miss guest preferences, or chatbots give wrong booking information, revenue leaks and guest satisfaction plummets. Dynatrace ensures every AI-powered hospitality experience is accurate, performant, and revenue-optimizing.',
     painPoints: [
       'AI dynamic pricing engines setting incorrect rates during peak demand — losing revenue or pricing out guests',
@@ -1479,7 +1588,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🍽️',
     industry: 'Food & Beverage',
     color: '#ff5722',
-    tagline: 'AI-optimized restaurants — from kitchen to customer, observable',
+    tagline: 'Speed, quality, and loyalty in food and beverage depend on flawless coordination across every touchpoint',
     description: 'Restaurant chains and food service companies are deploying AI for demand-based menu pricing, AI-powered kitchen production optimization, predictive inventory management, and personalized ordering recommendations. When AI pricing alienates customers, kitchen AI miscalculates prep times, or inventory predictions cause waste or stockouts, margins evaporate. Dynatrace ensures AI-driven food operations are accurate, efficient, and profit-maximizing.',
     painPoints: [
       'AI demand forecasting errors causing food waste or stockouts during peak hours',
@@ -1585,7 +1694,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🎮',
     industry: 'Gaming & Entertainment',
     color: '#673ab7',
-    tagline: 'AI-powered player experiences — engaging, fair, observable',
+    tagline: 'Player acquisition is expensive — retention is won in latency, fairness, and live-ops execution',
     description: 'Gaming companies are deploying AI for player matchmaking, AI-generated content, dynamic difficulty adjustment, personalized monetization, and AI anti-cheat systems. When matchmaking AI creates unfair lobbies, AI content generation produces broken assets, or AI monetization pushes players too aggressively, player engagement tanks and revenue follows. Dynatrace ensures AI-powered gaming experiences are fair, performant, and retention-optimizing.',
     painPoints: [
       'AI matchmaking creating unbalanced lobbies that frustrate players and increase churn',
@@ -1691,7 +1800,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🏭',
     industry: 'Industrial Manufacturing',
     color: '#607d8b',
-    tagline: 'AI-driven Industry 4.0 — predictive, optimized, observable',
+    tagline: 'OEE, quality yield, and supply continuity are the metrics boards measure — and where digital failures hide',
     description: 'Manufacturers are deploying AI for predictive quality control, AI-optimized production scheduling, digital twin simulation, AI-driven supply chain optimization, and predictive maintenance. When AI quality models miss defects, production AI creates bottlenecks, or predictive maintenance triggers false alarms, the cost impacts cascade through the entire supply chain. Dynatrace ensures AI-powered manufacturing delivers on the Industry 4.0 promise with measurable, observable outcomes.',
     painPoints: [
       'AI quality control models missing defects that reach customers, causing costly recalls',
@@ -1797,7 +1906,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🏠',
     industry: 'Real Estate & Property',
     color: '#00897b',
-    tagline: 'AI-powered property management — smarter buildings, better returns, observable',
+    tagline: 'From search to signed lease, every digital touchpoint shapes conversion, trust, and portfolio revenue',
     description: 'Real estate companies are deploying AI for automated property valuation, AI-driven tenant screening, predictive maintenance for building systems, AI-optimized energy management, and intelligent lease pricing. When AI valuations are wrong, tenant screening AI introduces bias, or smart building AI wastes energy instead of saving it, property portfolios underperform. Dynatrace ensures AI-driven real estate operations are accurate, fair, and value-maximizing.',
     painPoints: [
       'AI automated valuation models (AVMs) producing inaccurate property valuations that mislead investment decisions',
@@ -1903,7 +2012,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '💰',
     industry: 'Wealth Management & Investment',
     color: '#006064',
-    tagline: 'AI-powered investing — accurate, compliant, observable',
+    tagline: 'Client trust and regulatory standing are built on portfolio accuracy and advisory responsiveness',
     description: 'Wealth managers and investment firms are deploying AI for portfolio optimization, robo-advisory, AI-driven risk modeling, automated compliance monitoring, and personalized client engagement. When AI portfolio recommendations underperform, robo-advisors give unsuitable advice, or AI risk models fail during market stress, assets under management erode and regulatory penalties follow. Dynatrace ensures AI-driven wealth management is accurate, compliant, and value-generating.',
     painPoints: [
       'AI portfolio optimization models underperforming benchmarks without detection, quietly eroding client AUM',
@@ -2009,7 +2118,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '⚖️',
     industry: 'Legal Services',
     color: '#795548',
-    tagline: 'AI-powered legal practice — faster, fairer, observable',
+    tagline: 'Matter economics and client satisfaction track directly to workflow speed and knowledge accessibility',
     description: 'Law firms and legal departments are deploying AI for contract analysis, AI-powered legal research, eDiscovery automation, predictive case outcomes, and AI-assisted document drafting. When AI misses critical contract clauses, gives incorrect legal research results, or eDiscovery AI fails to surface relevant documents, the consequences range from lost cases to malpractice claims. Dynatrace ensures AI-driven legal technology is accurate, reliable, and audit-ready.',
     painPoints: [
       'AI contract analysis missing critical clauses or obligations, creating liability exposure for clients',
@@ -2115,7 +2224,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🎬',
     industry: 'Media & Entertainment',
     color: '#9c27b0',
-    tagline: 'AI-powered content — personalized, profitable, observable',
+    tagline: 'Audience attention is finite — poor recommendations, buffering, and outages hand it straight to a competitor',
     description: 'Media and entertainment companies are deploying AI for content recommendation engines, AI-driven ad targeting, automated content moderation, AI-powered streaming optimization, and generative AI for content creation. When recommendation AI fails to engage viewers, ad targeting AI wastes spend, or streaming AI delivers poor quality, subscriber growth stalls and ad revenue drops. Dynatrace ensures AI-driven media experiences are engaging, monetizable, and quality-assured.',
     painPoints: [
       'AI recommendation engines failing to personalize — increasing content discovery friction and subscriber churn',
@@ -2221,7 +2330,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🌾',
     industry: 'Agriculture & AgriTech',
     color: '#4caf50',
-    tagline: 'AI-powered precision farming — sustainable, efficient, observable',
+    tagline: 'Yield, input cost, and harvest timing depend on data-driven decisions made at exactly the right moment',
     description: 'AgriTech companies are deploying AI for crop yield prediction, precision irrigation, livestock health monitoring, autonomous farming equipment, and supply chain traceability. When AI irrigation models waste water, yield predictions mislead planting decisions, or livestock AI misses disease indicators, farm profitability and food security suffer. Dynatrace ensures AI-driven agriculture is data-accurate, resource-efficient, and yield-maximizing.',
     painPoints: [
       'AI crop yield predictions diverging from actual harvests, causing mispriced forward contracts',
@@ -2325,7 +2434,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🏗️',
     industry: 'Construction & Engineering',
     color: '#ff9800',
-    tagline: 'AI-powered project delivery — on time, on budget, observable',
+    tagline: 'Project profitability hinges on schedule adherence, procurement accuracy, and coordination quality',
     description: 'Construction firms are deploying AI for project cost estimation, BIM clash detection, safety hazard prediction, schedule optimization, and autonomous site equipment. When AI estimates miss the mark, safety AI fails to flag hazards, or schedule AI creates unrealistic timelines, projects overrun and lives are at risk. Dynatrace ensures AI-powered construction is safe, predictable, and profit-protecting.',
     painPoints: [
       'AI cost estimation models producing inaccurate bids, leading to margin erosion on fixed-price contracts',
@@ -2429,7 +2538,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🛡️',
     industry: 'Defence & Aerospace',
     color: '#37474f',
-    tagline: 'AI-powered mission readiness — secure, resilient, observable',
+    tagline: 'Mission readiness and asset availability have zero tolerance for digital failure or undetected degradation',
     description: 'Defence and aerospace organizations are deploying AI for mission planning, predictive fleet maintenance, autonomous systems, cybersecurity threat detection, and logistics optimization. When AI mission planning makes flawed assessments, maintenance AI misses critical failures, or cyber AI generates excessive false alerts, operational readiness degrades. Dynatrace ensures AI-powered defence systems are reliable, secure, and mission-ready.',
     painPoints: [
       'AI mission planning systems producing assessments based on stale or incomplete intelligence data',
@@ -2533,7 +2642,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '⛏️',
     industry: 'Mining & Natural Resources',
     color: '#6d4c41',
-    tagline: 'AI-powered extraction — safer, leaner, observable',
+    tagline: 'Throughput, safety, and cost are all at risk when equipment and operations data is incomplete or late',
     description: 'Mining companies are deploying AI for exploration targeting, autonomous haul trucks, safety prediction, environmental monitoring, and ore grade optimization. When exploration AI targets wrong deposits, autonomous trucks make unsafe decisions, or grade prediction AI misclassifies ore, billions in capital are wasted. Dynatrace ensures AI-driven mining operations are safe, efficient, and value-maximizing.',
     painPoints: [
       'AI exploration models targeting uneconomic deposits, wasting drilling capital',
@@ -2637,7 +2746,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🚢',
     industry: 'Shipping & Maritime',
     color: '#0277bd',
-    tagline: 'AI-navigated supply chains — vessel to port, observable',
+    tagline: 'Port efficiency, container visibility, and route economics all depend on real-time operational intelligence',
     description: 'Maritime companies deploy AI for route optimization, port scheduling, predictive vessel maintenance, container tracking, and weather-risk modeling. When route AI selects suboptimal paths, port scheduling AI creates congestion, or maintenance AI fails to predict engine failures, the cost per TEU skyrockets. Dynatrace ensures every AI decision on the water is measured and optimized.',
     painPoints: [
       'Route optimization AI selecting suboptimal paths, increasing fuel costs and voyage duration',
@@ -2741,7 +2850,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '👗',
     industry: 'Fashion & Luxury',
     color: '#ad1457',
-    tagline: 'AI-styled commerce — from runway to revenue, observable',
+    tagline: 'Speed to market and margin control are driven by trend signals, inventory accuracy, and channel performance',
     description: 'Fashion and luxury brands deploy AI for trend forecasting, personalized styling, inventory optimization, virtual try-on, and counterfeit detection. When trend AI forecasts the wrong styles, personalization AI alienates high-value clients, or inventory AI causes stockouts on hero products, brand equity and margins erode rapidly. Dynatrace ensures AI-powered fashion delivers both creativity and commercial performance.',
     painPoints: [
       'Trend forecasting AI predicting wrong styles, leading to excess inventory and deep markdowns',
@@ -2845,7 +2954,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🏟️',
     industry: 'Sports & Live Events',
     color: '#2e7d32',
-    tagline: 'AI-powered fan experiences — every event, observable',
+    tagline: 'Fan experience, venue operations, and sponsorship value are all measured in real-time moments',
     description: 'Sports and live entertainment companies deploy AI for dynamic ticket pricing, fan engagement personalization, athlete performance analytics, broadcasting optimization, and venue operations. When pricing AI undervalues premium events, fan recommendation AI alienates audiences, or broadcasting AI selects wrong camera angles, revenue and viewer satisfaction plummet. Dynatrace ensures every AI touchpoint across the fan journey is measured.',
     painPoints: [
       'Dynamic pricing AI undervaluing premium events or overpricing low-demand matches, leaving revenue on the table',
@@ -2949,7 +3058,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '📢',
     industry: 'Advertising & MarTech',
     color: '#e65100',
-    tagline: 'AI-optimized campaigns — every impression, observable',
+    tagline: 'Campaign ROI lives in attribution accuracy, budget efficiency, and the speed of creative decision-making',
     description: 'Advertising and marketing technology companies deploy AI for programmatic bidding, audience targeting, creative optimization, attribution modeling, and campaign automation. When bidding AI overspends on low-value impressions, targeting AI reaches wrong audiences, or attribution AI misallocates credit, marketing budgets burn with poor ROI. Dynatrace ensures AI-driven marketing spend is transparent, measurable, and optimized.',
     painPoints: [
       'Programmatic bidding AI overspending on low-quality inventory, wasting media budgets',
@@ -3053,7 +3162,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '👥',
     industry: 'HR & Workforce',
     color: '#4527a0',
-    tagline: 'AI-powered talent — hire to retire, observable',
+    tagline: 'Talent acquisition and workforce productivity both depend on friction-free digital experiences',
     description: 'HR and workforce management companies deploy AI for talent acquisition, employee engagement prediction, skills gap analysis, workforce planning, and attrition risk modeling. When hiring AI introduces bias, engagement AI misreads sentiment, or attrition AI fails to flag flight risks, organizations lose critical talent and face compliance exposure. Dynatrace ensures AI-driven people decisions are fair, accurate, and value-creating.',
     painPoints: [
       'Talent acquisition AI introducing unconscious bias, creating legal and diversity risks',
@@ -3157,7 +3266,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🤝',
     industry: 'Nonprofit & Public Health',
     color: '#00695c',
-    tagline: 'AI for social impact — every program, observable',
+    tagline: 'Mission impact and donor confidence depend on operational efficiency and transparent program outcomes',
     description: 'Nonprofit and public health organizations deploy AI for donor engagement, program outcome prediction, disease surveillance, resource allocation, and impact measurement. When donor AI mistargets campaigns, program AI misallocates resources, or surveillance AI misses outbreak signals, vulnerable populations suffer and donor trust erodes. Dynatrace ensures AI-driven social impact programs are transparent, effective, and measurable.',
     painPoints: [
       'Donor engagement AI mistarging campaigns, reducing fundraising conversion and donor retention',
@@ -3261,7 +3370,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '💳',
     industry: 'Payments & Fintech',
     color: '#1565c0',
-    tagline: 'AI-secured transactions — every payment, observable',
+    tagline: 'Authorization rates, fraud prevention, and merchant trust are built on millisecond-level decisioning',
     description: 'Payments and fintech companies deploy AI for fraud detection, transaction routing, credit decisioning, regulatory compliance, and customer onboarding. When fraud AI misses sophisticated attacks, routing AI selects suboptimal processors, or credit AI makes unfair decisions, financial losses mount and regulatory penalties follow. Dynatrace ensures AI-powered financial infrastructure is fast, fair, and fraud-resistant.',
     painPoints: [
       'Fraud detection AI missing sophisticated attack patterns while generating excessive false positives that block legitimate transactions',
@@ -3365,7 +3474,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🛡️',
     industry: 'Cybersecurity',
     color: '#b71c1c',
-    tagline: 'AI-defended enterprises — every threat, observable',
+    tagline: 'Threat response time and dwell time are the metrics that determine the severity and cost of any breach',
     description: 'Cybersecurity companies deploy AI for threat detection, incident response automation, vulnerability prioritization, identity analytics, and security orchestration. When detection AI misses advanced persistent threats, response AI triggers wrong playbooks, or vulnerability AI mispriotizes patches, organizations face breaches and compliance failures. Dynatrace ensures AI-driven security operations are precise, timely, and effective.',
     painPoints: [
       'Threat detection AI generating overwhelming alert volumes with excessive false positives, causing analyst fatigue',
@@ -3469,7 +3578,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🚆',
     industry: 'Rail & Public Transit',
     color: '#37474f',
-    tagline: 'AI-optimized transit — every journey, observable',
+    tagline: 'On-time performance, safety compliance, and passenger experience depend on coordination working at scale',
     description: 'Rail and public transit operators deploy AI for timetable optimization, predictive maintenance, passenger flow management, energy efficiency, and safety monitoring. When scheduling AI creates conflicts, maintenance AI misses critical defects, or passenger AI miscalculates demand, delays cascade across networks and safety risk increases. Dynatrace ensures AI-driven transit networks are punctual, safe, and efficient.',
     painPoints: [
       'Timetable optimization AI creating scheduling conflicts that cascade into network-wide delays',
@@ -3573,7 +3682,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🚗',
     industry: 'Ride-hailing & Mobility',
     color: '#000000',
-    tagline: 'AI-dispatched mobility — every ride, observable',
+    tagline: 'Marketplace efficiency and safety are built on matching, routing, and trust all operating seamlessly',
     description: 'Ride-hailing and mobility companies deploy AI for dynamic pricing, driver-rider matching, route optimization, demand forecasting, and safety monitoring. When pricing AI surges incorrectly, matching AI creates poor driver-rider pairings, or demand AI underestimates peak zones, revenue leaks and customer satisfaction drops. Dynatrace ensures AI-driven mobility platforms deliver optimal experiences at scale.',
     painPoints: [
       'Dynamic pricing AI applying incorrect surge multipliers, driving away riders or underpaying drivers',
@@ -3677,7 +3786,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '⚡',
     industry: 'EV & Charging Infrastructure',
     color: '#43a047',
-    tagline: 'AI-charged mobility — every station, observable',
+    tagline: 'Driver adoption and network economics depend on every charging session succeeding first time',
     description: 'EV and charging infrastructure companies deploy AI for charge station demand prediction, grid load balancing, battery health monitoring, dynamic pricing, and fleet charging optimization. When demand AI miscalculates station usage, grid AI fails to balance loads, or battery AI misjudges degradation, charger downtime increases and grid instability follows. Dynatrace ensures AI-driven EV infrastructure is reliable, efficient, and scalable.',
     painPoints: [
       'Demand prediction AI miscalculating charger utilization, causing driver frustration and revenue loss',
@@ -3781,7 +3890,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🏙️',
     industry: 'Smart Cities & Urban Planning',
     color: '#546e7a',
-    tagline: 'AI-orchestrated cities — every service, observable',
+    tagline: 'Citizen quality of life is shaped by invisible infrastructure performing reliably and predictably',
     description: 'Smart city programs deploy AI for traffic management, public safety, energy grid optimization, waste collection, and citizen service delivery. When traffic AI fails to adapt signal timing, safety AI triggers false alarms, or grid AI miscalculates load, urban services degrade and citizen trust erodes. Dynatrace ensures AI-powered city infrastructure delivers measurable improvements in quality of life.',
     painPoints: [
       'Traffic management AI failing to adapt signal timing to real-time conditions, increasing congestion',
@@ -3885,7 +3994,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🔬',
     industry: 'Semiconductors & Chips',
     color: '#283593',
-    tagline: 'AI-fabricated precision — every wafer, observable',
+    tagline: 'Yield loss in fabrication is costly — detecting process excursions early is where value is recovered',
     description: 'Semiconductor companies deploy AI for defect detection, yield optimization, process control, supply chain planning, and design verification. When defect AI misclassifies wafer anomalies, yield AI recommends wrong process adjustments, or supply AI miscalculates demand, billions in fab capacity are wasted. Dynatrace ensures AI-driven semiconductor manufacturing achieves maximum yield and minimum defectivity.',
     painPoints: [
       'Defect detection AI misclassifying wafer anomalies, allowing defective dies through or scrapping good ones',
@@ -3989,7 +4098,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🧪',
     industry: 'Chemical & Petrochemical',
     color: '#795548',
-    tagline: 'AI-optimized processes — every reaction, observable',
+    tagline: 'Process safety, batch quality, and regulatory compliance demand continuous operational insight',
     description: 'Chemical and petrochemical companies deploy AI for process optimization, safety monitoring, quality prediction, energy management, and environmental compliance. When process AI recommends suboptimal parameters, safety AI misses hazardous conditions, or quality AI allows off-spec product, the consequences range from waste and inefficiency to catastrophic incidents. Dynatrace ensures AI-driven chemical operations are safe, compliant, and value-maximizing.',
     painPoints: [
       'Process optimization AI recommending suboptimal reactor parameters, reducing yield and increasing energy costs',
@@ -4093,7 +4202,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '💧',
     industry: 'Water & Wastewater',
     color: '#0288d1',
-    tagline: 'AI-managed water — every drop, observable',
+    tagline: 'Water security and service continuity depend on leak detection, treatment reliability, and field responsiveness',
     description: 'Water utilities deploy AI for leak detection, treatment optimization, demand forecasting, network pressure management, and regulatory compliance. When leak AI misses pipe failures, treatment AI allows quality violations, or demand AI miscalculates consumption, water is wasted and public health is at risk. Dynatrace ensures AI-driven water infrastructure is efficient, safe, and compliant.',
     painPoints: [
       'Leak detection AI failing to identify pipe failures, allowing non-revenue water losses to escalate',
@@ -4197,7 +4306,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '💼',
     industry: 'Consulting & Professional Services',
     color: '#455a64',
-    tagline: 'AI-augmented expertise — every engagement, observable',
+    tagline: 'Margin and client outcomes both track to utilization, knowledge reuse, and delivery discipline',
     description: 'Consulting and professional services firms deploy AI for resource allocation, project profitability prediction, knowledge management, proposal automation, and client insight generation. When staffing AI assigns wrong expertise, profitability AI misestimates project margins, or knowledge AI surfaces irrelevant precedents, utilization drops and margins shrink. Dynatrace ensures AI-driven professional services operations are profitable, efficient, and client-delighting.',
     painPoints: [
       'Resource allocation AI assigning consultants with mismatched skills, reducing engagement quality and utilization',
@@ -4301,7 +4410,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🖥️',
     industry: 'Data Centres & Cloud Infrastructure',
     color: '#37474f',
-    tagline: 'AI-cooled compute — every rack, observable',
+    tagline: 'Uptime, energy efficiency, and capacity availability are the commercial foundation of every digital service',
     description: 'Data centre operators deploy AI for cooling optimization, power management, capacity planning, workload placement, and predictive maintenance. When cooling AI wastes energy, power AI overloads circuits, or placement AI creates hotspots, PUE increases and availability suffers. Dynatrace ensures AI-managed data centre operations maximize efficiency while maintaining five-nines availability.',
     painPoints: [
       'Cooling AI wasting energy by overcooling or creating hot/cold aisle inefficiencies',
@@ -4405,7 +4514,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🤖',
     industry: 'Robotics & Warehouse Automation',
     color: '#e64a19',
-    tagline: 'AI-directed fulfillment — every pick, observable',
+    tagline: 'Task success rates and fleet efficiency are the proof points that drive robotics investment and scale',
     description: 'Warehouse and logistics companies deploy AI for robotic picking, autonomous navigation, inventory placement, order batching, and predictive maintenance. When picking AI selects wrong items, navigation AI creates path conflicts, or inventory AI misplaces SKUs, fulfillment speed drops and error rates climb. Dynatrace ensures AI-driven warehouse automation delivers the speed, accuracy, and throughput that modern commerce demands.',
     painPoints: [
       'Robotic picking AI selecting wrong items or failing to grasp products, reducing pick accuracy and speed',
@@ -4509,7 +4618,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '📱',
     industry: 'Social Media & Platforms',
     color: '#1976d2',
-    tagline: 'AI-curated feeds — every scroll, observable',
+    tagline: 'Platform health drives creator retention, advertiser confidence, and regulatory standing simultaneously',
     description: 'Social media platforms deploy AI for content recommendation, moderation, ad targeting, creator monetization, and trend prediction. When feed AI shows irrelevant content, moderation AI misses harmful posts or overcensors, or ad AI undervalues inventory, user engagement drops and advertiser trust erodes. Dynatrace ensures AI-driven platform experiences are engaging, safe, and commercially optimized.',
     painPoints: [
       'Feed recommendation AI showing irrelevant or repetitive content, reducing session time and daily active users',
@@ -4613,7 +4722,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🛒',
     industry: 'Online Marketplaces',
     color: '#ff6f00',
-    tagline: 'AI-matched commerce — every listing, observable',
+    tagline: 'Liquidity and buyer trust are built on match quality, checkout reliability, and fraud prevention working together',
     description: 'Online marketplaces deploy AI for search relevance, recommendation engines, seller quality scoring, dynamic pricing, and fraud prevention. When search AI returns irrelevant results, recommendation AI fails to personalize, or seller AI misscores quality, buyer trust drops and GMV declines. Dynatrace ensures AI-driven marketplace experiences convert browsers to buyers at scale.',
     painPoints: [
       'Search AI returning irrelevant results, causing buyer frustration and cart abandonment',
@@ -4717,7 +4826,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '📰',
     industry: 'Publishing & News',
     color: '#424242',
-    tagline: 'AI-curated journalism — every story, observable',
+    tagline: 'Subscriber retention and advertising yield both depend on content discovery and paywall experiences working',
     description: 'Publishers and news organizations deploy AI for content recommendation, paywall optimization, audience segmentation, ad yield management, and automated journalism. When recommendation AI creates filter bubbles, paywall AI blocks valuable readers, or ad AI undermonetizes premium content, subscriber growth stalls and revenue declines. Dynatrace ensures AI-driven publishing delivers engaged audiences and sustainable business models.',
     painPoints: [
       'Content recommendation AI creating echo chambers that reduce content diversity and long-term engagement',
@@ -4821,7 +4930,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🎵',
     industry: 'Music & Audio',
     color: '#1db954',
-    tagline: 'AI-tuned listening — every stream, observable',
+    tagline: 'Artist and listener loyalty are earned through recommendation quality and playback reliability at scale',
     description: 'Music and audio platforms deploy AI for playlist curation, music discovery, royalty calculation, audio quality optimization, and creator analytics. When playlist AI curates poorly, discovery AI fails to surface new artists, or royalty AI miscalculates payments, listener retention drops and creator trust erodes. Dynatrace ensures AI-driven audio experiences keep listeners engaged and creators fairly compensated.',
     painPoints: [
       'Playlist curation AI creating repetitive or mismatched playlists that reduce listening time',
@@ -4925,7 +5034,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '📊',
     industry: 'Accounting & Audit',
     color: '#1a237e',
-    tagline: 'AI-audited accuracy — every transaction, observable',
+    tagline: 'Close cycle confidence and audit readiness are built on accurate, timely financial data flows',
     description: 'Accounting firms and audit practices deploy AI for automated bookkeeping, anomaly detection, audit sampling, tax optimization, and regulatory compliance. When bookkeeping AI misclassifies transactions, audit AI selects poor samples, or tax AI applies wrong rules, financial statements become unreliable and regulatory risk escalates. Dynatrace ensures AI-driven accounting and audit processes are accurate, compliant, and trustworthy.',
     painPoints: [
       'Automated bookkeeping AI misclassifying transactions, requiring manual correction and delaying close',
@@ -5029,7 +5138,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🌱',
     industry: 'Environmental & ESG',
     color: '#2e7d32',
-    tagline: 'AI-measured sustainability — every metric, observable',
+    tagline: 'Regulatory credibility and investor confidence in ESG depend on data integrity and reporting completeness',
     description: 'ESG and sustainability platforms deploy AI for carbon accounting, supply chain emissions tracking, ESG scoring, climate risk modeling, and regulatory reporting. When carbon AI miscounts emissions, scoring AI misrates companies, or risk AI underestimates climate exposure, greenwashing lawsuits follow and investor confidence drops. Dynatrace ensures AI-driven ESG measurement is accurate, auditable, and trustworthy.',
     painPoints: [
       'Carbon accounting AI miscounting Scope 1/2/3 emissions, creating regulatory and reputational risk',
@@ -5133,7 +5242,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '♻️',
     industry: 'Waste Management & Recycling',
     color: '#558b2f',
-    tagline: 'AI-sorted sustainability — every bin, observable',
+    tagline: 'Service reliability and resource recovery economics depend on route accuracy and operational asset performance',
     description: 'Waste management companies deploy AI for route optimization, material sorting, contamination detection, fill-level monitoring, and recycling process optimization. When route AI creates inefficient schedules, sorting AI misclassifies materials, or fill-level AI miscalculates pickup urgency, costs increase and recycling rates suffer. Dynatrace ensures AI-driven waste operations maximize recycling rates while minimizing collection costs.',
     painPoints: [
       'Route optimization AI creating inefficient collection schedules, increasing fuel costs and emissions',
@@ -5237,7 +5346,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🛵',
     industry: 'Food Delivery & Quick Commerce',
     color: '#d84315',
-    tagline: 'AI-dispatched delivery — every order, observable',
+    tagline: 'Customer loyalty and restaurant partner health live in order speed, accuracy, and full transparency',
     description: 'Food delivery and quick commerce companies deploy AI for order dispatching, delivery time prediction, driver assignment, dark store inventory, and demand forecasting. When dispatch AI assigns wrong drivers, ETA AI miscalculates delivery windows, or demand AI misforecasts meal prep volumes, late deliveries and food waste escalate. Dynatrace ensures AI-powered delivery achieves speed, accuracy, and efficiency at scale.',
     painPoints: [
       'Dispatch AI assigning suboptimal driver-order pairings, increasing delivery times and costs',
@@ -5341,7 +5450,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🎰',
     industry: 'Lottery & Regulated Betting',
     color: '#6a1b9a',
-    tagline: 'AI-regulated gaming — every wager, observable',
+    tagline: 'Draw integrity, retail terminal availability, and responsible gaming all depend on operational precision',
     description: 'Lottery and regulated betting operators deploy AI for responsible gambling detection, fraud prevention, odds optimization, player engagement, and regulatory compliance. When responsible gambling AI misses problem player signals, fraud AI fails to detect collusion, or compliance AI misreports to regulators, licenses are at risk. Dynatrace ensures AI-driven regulated gaming is safe, fair, and compliant.',
     painPoints: [
       'Responsible gambling AI missing problem player behavioral patterns, failing duty of care obligations',
@@ -5445,7 +5554,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '💄',
     industry: 'Beauty & Cosmetics',
     color: '#e91e63',
-    tagline: 'AI-powered beauty — every recommendation, observable',
+    tagline: 'Conversion and loyalty are built on consistent experiences across every digital and physical touchpoint',
     description: 'Beauty and cosmetics brands deploy AI for virtual try-on experiences, skin analysis diagnostics, personalized product recommendations, shade matching, and ingredient safety analysis. When virtual try-on AI renders inaccurate results, skin analysis misclassifies conditions, or shade-matching AI fails across diverse skin tones, brands lose trust. Dynatrace ensures AI-driven beauty technology delivers inclusive, accurate, and personalized experiences.',
     painPoints: [
       'Virtual try-on AI rendering inaccurate visualizations, destroying purchase confidence and driving returns',
@@ -5549,7 +5658,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🐾',
     industry: 'Veterinary & Animal Health',
     color: '#4caf50',
-    tagline: 'AI-powered animal care — every diagnosis, observable',
+    tagline: 'Pet owner trust is built on appointment access, clinical care quality, and billing all working smoothly',
     description: 'Veterinary and animal health providers deploy AI for diagnostic imaging analysis, treatment recommendation, livestock health monitoring, drug interaction checking, and telemedicine triage. When diagnostic AI misclassifies conditions, treatment AI recommends incorrect dosages, or livestock monitoring fails to detect disease outbreaks early, animal welfare and business outcomes suffer. Dynatrace ensures AI-driven veterinary care is accurate, timely, and reliable.',
     painPoints: [
       'Diagnostic imaging AI misclassifying conditions across species, leading to delayed or incorrect treatment',
@@ -5653,7 +5762,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🏋️',
     industry: 'Fitness & Wellness',
     color: '#ff5722',
-    tagline: 'AI-powered wellness — every workout, observable',
+    tagline: 'Member retention is won at the first booking experience and maintained through consistent service delivery',
     description: 'Fitness and wellness companies deploy AI for personalized workout programming, nutrition planning, injury prevention, member retention prediction, and wearable health monitoring. When workout AI overtrains members causing injuries, nutrition AI ignores dietary restrictions, or retention AI fails to flag at-risk members, health outcomes and membership revenue suffer. Dynatrace ensures AI-driven fitness experiences are safe, effective, and personalized.',
     painPoints: [
       'Workout AI creating overtraining programs that cause injuries and member dissatisfaction',
@@ -5757,7 +5866,7 @@ const SOLUTIONS: VerticalSolution[] = [
     icon: '🛰️',
     industry: 'Space & Satellite',
     color: '#1a237e',
-    tagline: 'AI-powered space operations — every orbit, observable',
+    tagline: 'Mission success depends on ground systems, data pipelines, and operations all working without failure',
     description: 'Space and satellite companies deploy AI for orbital trajectory optimization, satellite health monitoring, Earth observation analytics, ground station management, and debris collision avoidance. When trajectory AI miscalculates orbital paths, health monitoring AI misses satellite anomalies, or collision avoidance AI fails to detect debris threats, missions worth hundreds of millions are at risk. Dynatrace ensures AI-driven space operations are precise, reliable, and mission-critical.',
     painPoints: [
       'Trajectory AI miscalculating orbital maneuvers, wasting precious fuel reserves and shortening mission life',
@@ -5872,6 +5981,7 @@ export const SolutionsPage: React.FC = () => {
   });
 
   const current = SOLUTIONS.find(s => s.id === selectedId) || SOLUTIONS[0];
+  const currentOptimizationTargets = getOptimizationTargetsForSolution(current);
 
   return (
     <Page>
@@ -6021,6 +6131,82 @@ export const SolutionsPage: React.FC = () => {
               </Paragraph>
             </div>
 
+            {/* Positioning principles */}
+            <div style={{
+              marginBottom: 28,
+              padding: '18px 20px',
+              borderRadius: 14,
+              background: 'linear-gradient(135deg, rgba(18,35,80,0.96), rgba(25,47,99,0.94))',
+              border: '1px solid rgba(188, 206, 255, 0.25)',
+              color: '#eef3ff',
+            }}>
+              <Strong style={{ display: 'block', marginBottom: 10, fontSize: 16, color: '#ffffff' }}>
+                Positioning principles
+              </Strong>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
+                {[
+                  'Start with the industry problem or outcome first. AI is the enabler, not the headline.',
+                  'Generalist partners respond better to customer and outcome language than to a long list of niche solutions.',
+                  'Deliberate alignment with major application vendors creates repeatable eco-partner motions over time.',
+                ].map((item, index) => (
+                  <div key={index} style={{
+                    padding: '12px 14px',
+                    borderRadius: 10,
+                    background: 'rgba(255,255,255,0.06)',
+                    border: '1px solid rgba(255,255,255,0.12)',
+                    fontSize: 13,
+                    lineHeight: 1.6,
+                  }}>
+                    {item}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Optimization targets */}
+            <div style={{
+              marginBottom: 28,
+              borderRadius: 14,
+              padding: '18px 20px',
+              color: '#e7ecff',
+              background: 'linear-gradient(140deg, #122350 0%, #1a2f63 55%, #11254a 100%)',
+              border: '1px solid rgba(188, 206, 255, 0.25)',
+              boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.08)',
+            }}>
+              <Strong style={{
+                display: 'block',
+                marginBottom: 12,
+                fontSize: 18,
+                lineHeight: 1.3,
+                color: '#f4f7ff',
+              }}>
+                Priority {current.industry} targets for optimization
+              </Strong>
+              <div style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                gap: 12,
+              }}>
+                {currentOptimizationTargets.map((target, index) => (
+                  <div
+                    key={`${current.id}-optimization-target-${index}`}
+                    style={{
+                      borderRadius: 10,
+                      padding: '10px 12px',
+                      fontSize: 13,
+                      lineHeight: 1.45,
+                      fontWeight: 600,
+                      color: '#f0f4ff',
+                      background: 'rgba(255, 255, 255, 0.04)',
+                      border: '1px solid rgba(188, 206, 255, 0.2)',
+                    }}
+                  >
+                    {target}
+                  </div>
+                ))}
+              </div>
+            </div>
+
             {/* Two-column layout: Pain Points + ROI */}
             <Flex gap={20} style={{ marginBottom: 28 }}>
               {/* Pain Points */}
@@ -6029,7 +6215,7 @@ export const SolutionsPage: React.FC = () => {
                 background: 'rgba(231,76,60,0.04)', border: '1px solid rgba(231,76,60,0.15)',
               }}>
                 <Strong style={{ fontSize: 13, display: 'block', marginBottom: 14 }}>
-                  🔥 Industry Pain Points
+                  🎯 What Drives Urgency in This Industry
                 </Strong>
                 {current.painPoints.map((point, i) => (
                   <div key={i} style={{
@@ -6048,7 +6234,7 @@ export const SolutionsPage: React.FC = () => {
                 background: 'rgba(39,174,96,0.04)', border: '1px solid rgba(39,174,96,0.15)',
               }}>
                 <Strong style={{ fontSize: 13, display: 'block', marginBottom: 14 }}>
-                  📈 Observability ROI
+                  📈 How Partners Win in This Vertical
                 </Strong>
                 {current.roiPoints.map((point, i) => (
                   <div key={i} style={{
@@ -6080,7 +6266,10 @@ export const SolutionsPage: React.FC = () => {
 
             {/* Integrations */}
             <div style={{ marginBottom: 28 }}>
-              <Strong style={{ fontSize: 13, display: 'block', marginBottom: 12 }}>🔌 Integration Partners</Strong>
+              <Strong style={{ fontSize: 13, display: 'block', marginBottom: 4 }}>🔌 Application Ecosystem Partners</Strong>
+              <Paragraph style={{ fontSize: 12, color: Colors.Text.Neutral.Subdued, marginBottom: 12, lineHeight: 1.6 }}>
+                These are the major platforms your customers have already invested in. Each one is an entry point for a business-outcome conversation — and deliberate alignment with these ISVs builds repeatable partner positioning.
+              </Paragraph>
               {current.integrations.map((integration, i) => (
                 <div
                   key={i}
@@ -6272,10 +6461,7 @@ export const SolutionsPage: React.FC = () => {
               background: 'rgba(108,44,156,0.04)', border: `1px solid ${Colors.Border.Neutral.Default}`,
               fontSize: 12, color: Colors.Text.Neutral.Subdued, lineHeight: 1.7,
             }}>
-              <strong>💡 About Solution Packs:</strong> These are placeholder solution packs showing how Dynatrace Business Observability
-              can be positioned for specific industries. Each pack includes pre-built demo journeys, integration partner mapping,
-              ROI talking points, and industry-specific KPIs. Integration details are illustrative — actual integration depth
-              will vary by partner and deployment.
+              <strong>💡 About these industry packs:</strong> Start with the business need — not with AI or observability. Each pack maps the outcomes your customers are measured on, the applications they run, and the conversations that resonate with generalist partners. Use integration partners as conversation entry points, not technical checklists. Depth of integration is illustrative and grows with partner maturity.
             </div>
           </div>
         </Flex>

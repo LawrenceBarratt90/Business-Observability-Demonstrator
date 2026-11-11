@@ -1,0 +1,146 @@
+name: "Manual (Legacy) vs Agentic AI Journey Comparison"
+type: dashboard
+content:
+  annotations: []
+  importedWithCode: false
+  settings:
+    defaultTimeframe:
+      enabled: true
+      value:
+        from: now()-2h
+        to: now()
+  layouts:
+    "1":
+      x: 0
+      "y": 0
+      w: 24
+      h: 3
+    "2":
+      x: 0
+      "y": 3
+      w: 12
+      h: 6
+    "3":
+      x: 12
+      "y": 3
+      w: 12
+      h: 6
+    "4":
+      x: 0
+      "y": 9
+      w: 8
+      h: 6
+    "5":
+      x: 8
+      "y": 9
+      w: 8
+      h: 6
+    "6":
+      x: 16
+      "y": 9
+      w: 8
+      h: 6
+    "7":
+      x: 0
+      "y": 15
+      w: 24
+      h: 3
+  tiles:
+    "1":
+      title: "Manual (Legacy Node.js) vs Agentic AI (Ollama) Journeys"
+      type: markdown
+      content: |
+        **Manual/legacy** journeys run deterministic Node.js step services
+        (`services/runtime/dynamic-step-service.js`), captured as bizevents via the
+        `BizObs App` capture rule on `POST /process`.
+
+        **Agentic** journeys run Python/LangGraph step services
+        (`python-agent/langgraph_step_service.py`), one Ollama call per step, captured
+        as `bizevents.agentic.step` and traced under `<StepName>.executeStep` spans.
+        Service names always end in `-agentic` for this engine.
+    "2":
+      title: "Step Volume — Manual vs Agentic"
+      type: data
+      query: |
+        fetch bizevents
+        | filter event.category == "BizObs App" or event.type == "bizevents.agentic.step"
+        | fieldsAdd engine = if(event.category == "BizObs App", "manual", "agentic")
+        | summarize count(), by:{bin(timestamp, 5m), engine}
+        | sort timestamp asc
+      visualization: lineChart
+      visualizationSettings:
+        autoSelectVisualization: false
+      davis:
+        enabled: false
+        davisVisualization:
+          isAvailable: true
+    "3":
+      title: "Failure Rate — Manual vs Agentic"
+      type: data
+      query: |
+        fetch bizevents
+        | filter event.category == "BizObs App" or event.type == "bizevents.agentic.step"
+        | fieldsAdd engine = if(event.category == "BizObs App", "manual", "agentic")
+        | fieldsAdd failed = if(event.category == "BizObs App", rqBody.hasError == true, journeyStatus == "error")
+        | summarize total = count(), failures = countIf(failed == true), by:{engine}
+        | fieldsAdd failureRate = (failures / total) * 100
+      visualization: table
+      visualizationSettings:
+        autoSelectVisualization: false
+      davis:
+        enabled: false
+        davisVisualization:
+          isAvailable: true
+    "4":
+      title: "Avg Step Duration — Manual vs Agentic"
+      type: data
+      query: |
+        fetch spans
+        | filter span.name == "POST /process" or contains(span.name, ".executeStep")
+        | fieldsAdd engine = if(span.name == "POST /process", "manual", "agentic")
+        | summarize avgDurationMs = avg(duration) / 1000000, p90Ms = percentile(duration, 90) / 1000000, count(), by:{engine}
+      visualization: table
+      visualizationSettings:
+        autoSelectVisualization: false
+      davis:
+        enabled: false
+        davisVisualization:
+          isAvailable: true
+    "5":
+      title: "Agentic-Only: Ollama Token Usage"
+      type: data
+      query: |
+        timeseries tokens = sum(gen_ai.client.token.usage), by:{gen_ai.token.type}
+      visualization: lineChart
+      visualizationSettings:
+        autoSelectVisualization: false
+      davis:
+        enabled: false
+        davisVisualization:
+          isAvailable: true
+    "6":
+      title: "Active Services by Engine"
+      type: data
+      query: |
+        fetch dt.entity.service
+        | fieldsAdd engine = if(contains(entity.name, "-agentic"), "agentic", "manual")
+        | summarize count(), by:{engine}
+      visualization: pieChart
+      visualizationSettings:
+        autoSelectVisualization: false
+      davis:
+        enabled: false
+        davisVisualization:
+          isAvailable: true
+    "7":
+      title: "Known gaps in this data"
+      type: markdown
+      content: |
+        - **Manual bizevents (`BizObs App` category) and agentic bizevents
+          (`bizevents.agentic.step`) both show 0 results over the last 7 days** as of
+          this dashboard's creation — no manual journey has been run recently, and the
+          agentic `send_bizevent()` HTTP POST to `/api/v2/bizevents/ingest` is failing
+          silently (likely a scope issue on the API token used for ingest). Fix that
+          ingest path before trusting tiles 2 and 3.
+        - Tiles 4-6 use spans/entities, which are confirmed working for agentic
+          journeys this session — more reliable right now than the bizevent tiles.

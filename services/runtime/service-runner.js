@@ -43,7 +43,15 @@ process.env.DT_APPLICATION_ID = serviceName;
 
 // 🔑 DT_CUSTOM_PROP: Adds custom metadata properties to the service
 if (!process.env.DT_CUSTOM_PROP || !process.env.DT_CUSTOM_PROP.includes('dtServiceName=')) {
-  process.env.DT_CUSTOM_PROP = `dtServiceName=${serviceName} companyName=${companyName} domain=${domain} industryType=${industryType}`;
+  const norm = (v) => String(v || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+  process.env.DT_CUSTOM_PROP = [
+    `dtServiceName=${norm(serviceName)}`,
+    `companyName=${norm(companyName)}`,
+    `domain=${norm(domain)}`,
+    `industryType=${norm(industryType)}`,
+    `journeyType=${norm(journeyTypeEnv)}`,
+    `stepName=${norm(stepNameEnv)}`,
+  ].join(' ');
 }
 
 // Internal env vars for app-level code
@@ -60,25 +68,99 @@ function normalizeDtTags() {
   const normalizedJourneyType = journeyTypeEnv.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
   const normalizedStep = stepNameEnv.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
   const baseTags = currentTags || [
-    `company=`,
-    `service=`,
+    `[Environment]company:${normalizedCompany}`,
+    `[Environment]journey-type:${normalizedJourneyType}`,
+    `company=${normalizedCompany}`,
+    `service=${normalizedService}`,
     'app=bizobs-journey',
     'environment=ace-box',
-    `industry=`,
-    `journey-type=`,
-    `journey-detail=`,
+    `industry=${normalizedIndustry}`,
+    `journey-type=${normalizedJourneyType}`,
+    `journey-detail=${normalizedStep}`,
   ].join(' ');
-  const ensureTag = (tags, key, value) => tags.includes(`=`) ? tags : ` =`;
-  let tags = baseTags;
-  tags = ensureTag(tags, 'companyName', normalizedCompany);
-  tags = ensureTag(tags, 'industryType', normalizedIndustry);
-  tags = ensureTag(tags, 'domain', normalizedDomain);
-  tags = ensureTag(tags, 'journeyType', normalizedJourneyType);
-  tags = ensureTag(tags, 'stepName', normalizedStep);
-  process.env.DT_TAGS = tags.trim();
+
+  const tagsList = baseTags
+    .split(/[\s,]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  const hasTag = (token) => tagsList.some((t) => t === token || t.startsWith(`${token}=`));
+  const ensureEqTag = (key, value) => {
+    if (!hasTag(key)) tagsList.push(`${key}=${value}`);
+  };
+  const ensureRawTag = (token) => {
+    if (!tagsList.includes(token)) tagsList.push(token);
+  };
+
+  ensureRawTag(`[Environment]company:${normalizedCompany}`);
+  ensureRawTag(`[Environment]journey-type:${normalizedJourneyType}`);
+  ensureEqTag('companyName', normalizedCompany);
+  ensureEqTag('industryType', normalizedIndustry);
+  ensureEqTag('domain', normalizedDomain);
+  ensureEqTag('journeyType', normalizedJourneyType);
+  ensureEqTag('stepName', normalizedStep);
+  ensureEqTag('primary_tags.company', normalizedCompany);
+  ensureEqTag('primary_tags.journey_type', normalizedJourneyType);
+  ensureEqTag('primary_tags.domain', normalizedDomain);
+  ensureEqTag('primary_tags.industry', normalizedIndustry);
+
+  process.env.DT_TAGS = tagsList.join(' ');
 }
 
+function normalizeDtCustomProps() {
+  const currentProps = String(process.env.DT_CUSTOM_PROP || '').trim();
+  const normalizedService = String(serviceName || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+  const normalizedCompany = String(companyName || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+  const normalizedDomain = String(domain || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+  const normalizedIndustry = String(industryType || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+  const normalizedJourneyType = String(journeyTypeEnv || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+  const normalizedStep = String(stepNameEnv || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+  const propsList = (currentProps || [
+    `dtServiceName=${normalizedService}`,
+    `companyName=${normalizedCompany}`,
+    `domain=${normalizedDomain}`,
+    `industryType=${normalizedIndustry}`,
+    `journeyType=${normalizedJourneyType}`,
+    `stepName=${normalizedStep}`,
+  ].join(' '))
+    .split(/[\s,]+/)
+    .map((prop) => prop.trim())
+    .filter(Boolean);
+
+  const hasProp = (key) => propsList.some((prop) => prop.startsWith(`${key}=`));
+  const ensureProp = (key, value) => {
+    if (!hasProp(key)) propsList.push(`${key}=${value}`);
+  };
+
+  ensureProp('dtServiceName', normalizedService);
+  ensureProp('companyName', normalizedCompany);
+  ensureProp('domain', normalizedDomain);
+  ensureProp('industryType', normalizedIndustry);
+  ensureProp('journeyType', normalizedJourneyType);
+  ensureProp('stepName', normalizedStep);
+
+  process.env.DT_CUSTOM_PROP = propsList.join(' ');
+}
+
+function normalizeOtelPrimaryTags() {
+  const normalizedCompany = companyName.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+  const normalizedIndustry = industryType.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+  const normalizedDomain = domain.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+  const normalizedJourneyType = journeyTypeEnv.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+  const normalizedService = serviceName.replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+
+  process.env.OTEL_RESOURCE_ATTRIBUTES = [
+    `service.name=${normalizedService}`,
+    `primary_tags.company=${normalizedCompany}`,
+    `primary_tags.journey_type=${normalizedJourneyType}`,
+    `primary_tags.domain=${normalizedDomain}`,
+    `primary_tags.industry=${normalizedIndustry}`,
+  ].join(',');
+}
+
+normalizeDtCustomProps();
 normalizeDtTags();
+normalizeOtelPrimaryTags();
 
 function createService(serviceName, mountFn) {
   // CRITICAL: Set process identity for Dynatrace detection immediately
@@ -91,12 +173,22 @@ function createService(serviceName, mountFn) {
     
     // 🔑 DT_CUSTOM_PROP: Adds custom metadata properties
     if (!process.env.DT_CUSTOM_PROP || !process.env.DT_CUSTOM_PROP.includes('dtServiceName=')) {
-      process.env.DT_CUSTOM_PROP = `dtServiceName=${serviceName} companyName=${companyName} domain=${domain} industryType=${industryType}`;
+      const norm = (v) => String(v || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+      process.env.DT_CUSTOM_PROP = [
+        `dtServiceName=${norm(serviceName)}`,
+        `companyName=${norm(companyName)}`,
+        `domain=${norm(domain)}`,
+        `industryType=${norm(industryType)}`,
+        `journeyType=${norm(journeyTypeEnv)}`,
+        `stepName=${norm(stepNameEnv)}`,
+      ].join(' ');
     }
     // Internal env vars for app-level code
     process.env.DT_SERVICE_NAME = serviceName;
     process.env.DYNATRACE_SERVICE_NAME = serviceName;
+    normalizeDtCustomProps();
     normalizeDtTags();
+    normalizeOtelPrimaryTags();
     
     // CRITICAL: Set process argv[0] to help with service detection
     // This changes what 'ps' shows as the command name

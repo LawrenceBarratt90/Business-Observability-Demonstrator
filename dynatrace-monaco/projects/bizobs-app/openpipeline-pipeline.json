@@ -19,6 +19,14 @@
       "type": "dql",
       "matcher": "true",
       "dqlScript": "fieldsAdd event.type = if(json.hasError == true, concat(event.type, ``, \" - Exception\"), else:{`event.type`})"
+    },
+    {
+      "id": "primary-tags-enrichment",
+      "displayName": "Primary Tags Enrichment",
+      "enabled": true,
+      "type": "dql",
+      "matcher": "true",
+      "dqlScript": "fieldsAdd primary_tags.company = coalesce(json.companyName, additionalfields.companyName), primary_tags.journey_type = coalesce(json.journeyType, additionalfields.journeyType), primary_tags.domain = coalesce(json.domain, additionalfields.domain), primary_tags.industry = coalesce(json.industryType, additionalfields.industryType)"
     }
   ]
 }

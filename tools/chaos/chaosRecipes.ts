@@ -20,6 +20,8 @@ export type ChaosType =
   | 'slow_responses'
   | 'disable_circuit_breaker'
   | 'disable_cache'
+  | 'dependency_timeout_storm'
+  | 'latency_brownout'
   | 'target_company'
   | 'custom_flag';
 
@@ -52,6 +54,102 @@ export interface ChaosResult {
 let chaosCounter = 0;
 function nextChaosId(): string {
   return `chaos-${Date.now()}-${++chaosCounter}`;
+}
+
+function buildSemanticFaultFlags(params: ChaosParams, targetService?: string): Record<string, unknown> {
+  const directive = (params.details?.semanticDirective || params.details?.serviceDirective || {}) as Record<string, unknown>;
+  const targetText = String(
+    directive.stepName || directive.targetService || targetService || params.target || ''
+  ).trim();
+  const normalizedTarget = targetText.toLowerCase();
+  const explicitFaultType = String(directive.faultType || '').trim().toLowerCase();
+  const explicitImpact = String(directive.impact || '').trim();
+  const explicitField = String(directive.targetField || '').trim();
+
+  const buildApprovalMismatch = () => ({
+    semanticFaultType: 'approval_mismatch',
+    semanticFaultField: explicitField || 'approvalStatus',
+    semanticFaultValue: 'mismatch',
+    semanticFaultStepName: targetText || 'ApprovalDecision',
+    semanticFaultBusinessImpact: explicitImpact || 'compliance_risk',
+    semanticFaultExceptionClass: 'ApprovalMismatchBusinessRuleError',
+    semanticFaultExceptionMessage: `Approval mismatch detected during ${targetText || 'ApprovalDecision'}`,
+    semanticFaultExceptionCategory: 'approval_integrity_violation',
+    semanticFaultEmitException: true,
+    semanticFaultHttpStatus: 409,
+    hasError: true,
+    errorType: 'approval_mismatch',
+    errorMessage: `Approval mismatch detected during ${targetText || 'ApprovalDecision'}`,
+    approvalStatus: 'approved',
+    approvalValidation: 'failed',
+    approvalSource: 'semantic_chaos',
+  });
+
+  const buildInventoryMismatch = () => ({
+    semanticFaultType: 'inventory_mismatch',
+    semanticFaultField: explicitField || 'inventoryAvailable',
+    semanticFaultValue: false,
+    semanticFaultStepName: targetText || 'ProductAvailabilityCheck',
+    semanticFaultBusinessImpact: explicitImpact || 'conversion_drop',
+    semanticFaultExceptionClass: 'InventoryMismatchBusinessRuleError',
+    semanticFaultExceptionMessage: `Inventory mismatch detected during ${targetText || 'ProductAvailabilityCheck'}`,
+    semanticFaultExceptionCategory: 'inventory_integrity_violation',
+    semanticFaultEmitException: true,
+    semanticFaultHttpStatus: 409,
+    hasError: true,
+    errorType: 'inventory_mismatch',
+    errorMessage: `Inventory mismatch detected during ${targetText || 'ProductAvailabilityCheck'}`,
+  });
+
+  const buildInvalidDiscount = () => ({
+    semanticFaultType: 'invalid_discount',
+    semanticFaultField: explicitField || 'discountApplied',
+    semanticFaultValue: 150,
+    semanticFaultStepName: targetText || 'PromotionValidation',
+    semanticFaultBusinessImpact: explicitImpact || 'margin_erosion',
+    semanticFaultExceptionClass: 'InvalidDiscountBusinessRuleError',
+    semanticFaultExceptionMessage: `Invalid discount detected during ${targetText || 'PromotionValidation'}`,
+    semanticFaultExceptionCategory: 'promotion_validation_failure',
+    semanticFaultEmitException: true,
+    semanticFaultHttpStatus: 422,
+    hasError: true,
+    errorType: 'invalid_discount',
+    errorMessage: `Invalid discount detected during ${targetText || 'PromotionValidation'}`,
+  });
+
+  const buildZeroOrderTotal = () => ({
+    semanticFaultType: 'zero_order_total',
+    semanticFaultField: explicitField || 'orderTotal',
+    semanticFaultValue: 0,
+    semanticFaultStepName: targetText || 'CheckoutAndPayment',
+    semanticFaultBusinessImpact: explicitImpact || 'revenue_loss',
+    semanticFaultExceptionClass: 'ZeroOrderTotalBusinessRuleError',
+    semanticFaultExceptionMessage: `Zero order total detected during ${targetText || 'CheckoutAndPayment'}`,
+    semanticFaultExceptionCategory: 'business_rule_violation',
+    semanticFaultEmitException: true,
+    semanticFaultHttpStatus: 422,
+    hasError: true,
+    errorType: 'zero_order_total',
+    errorMessage: `Zero order total detected during ${targetText || 'CheckoutAndPayment'}`,
+  });
+
+  if (explicitFaultType === 'approval_mismatch' || /approval|decision|underwrit/i.test(normalizedTarget)) {
+    return buildApprovalMismatch();
+  }
+
+  if (explicitFaultType === 'inventory_mismatch' || /inventory|availability|stock/.test(normalizedTarget)) {
+    return buildInventoryMismatch();
+  }
+
+  if (explicitFaultType === 'invalid_discount' || /discount|promotion|promo/.test(normalizedTarget)) {
+    return buildInvalidDiscount();
+  }
+
+  if (explicitFaultType === 'zero_order_total' || /checkout|payment|order/.test(normalizedTarget)) {
+    return buildZeroOrderTotal();
+  }
+
+  return {};
 }
 
 // ─── Dynamic Backend URL Resolution ────────────────────────────
@@ -96,6 +194,9 @@ async function callFeatureFlagAPI(
     if (body && method !== 'GET') opts.body = JSON.stringify(body);
     const res = await fetch(url, opts);
     const data = (await res.json()) as Record<string, unknown>;
+    if (path.startsWith('/api/feature_flag') && (!res.ok || data.success === false)) {
+      throw new Error(`Feature flag operation rejected: HTTP ${res.status}`);
+    }
     
     // Log the call for diagnostics
     if (!res.ok) {
@@ -110,6 +211,7 @@ async function callFeatureFlagAPI(
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     log.error(`Feature flag API call failed: ${method} ${url}`, { error: errorMsg });
+    if (path.startsWith('/api/feature_flag')) throw new Error(errorMsg);
     return { success: false, error: errorMsg };
   }
 }
@@ -140,10 +242,13 @@ function remediationEventMissing(result: Record<string, unknown>): boolean {
 
 function remediationErrorMessage(result: Record<string, unknown>, context: string): string {
   const eventDetails = (result?.eventDetails || {}) as Record<string, unknown>;
-  const reason = String(result?.error || result?.reason || eventDetails?.reason || '').trim();
-  return reason
-    ? `${context}: Dynatrace event was not created (${reason})`
-    : `${context}: Dynatrace event was not created`;
+  // Prefer result.reason (e.g. 'HTTP 403') over result.error — result.error already contains
+  // the full server error string which would double-wrap the message.
+  const reason = String(result?.reason || eventDetails?.reason || eventDetails?.status || result?.error || '').trim();
+  if (!reason) return `${context}: Dynatrace event was not created`;
+  // Guard: don't re-wrap if reason already starts with the DT prefix.
+  if (/^dynatrace event (was not created|creation failed)/i.test(reason)) return `${context}: ${reason}`;
+  return `${context}: Dynatrace event was not created (${reason})`;
 }
 
 // ─── Recipes ──────────────────────────────────────────────────
@@ -157,18 +262,21 @@ const enableErrorsRecipe: ChaosRecipe = {
     const intensity = params.intensity ?? 5;
     const errorRate = Math.min(intensity / 10, 1.0);
     const targetService = params.target && params.target !== 'default' ? params.target : undefined;
+    const semanticFaultFlags = buildSemanticFaultFlags(params, targetService);
+    const chaosExpiresAt = new Date(Date.now() + Number(params.durationMs)).toISOString();
+    const chaosMetadata = { chaosId: id, chaosExpiresAt, chaosType: 'enable_errors' };
     log.info(`👹 Enabling error injection (rate=${errorRate})`, { id, targetService: targetService || 'all' });
 
     // Set errors_per_transaction via the feature flag API (System B) — this is what child services actually read
     if (targetService) {
       await callFeatureFlagAPI('POST', '/api/feature_flag', {
-        flags: { errors_per_transaction: errorRate },
+        flags: { errors_per_transaction: errorRate, ...semanticFaultFlags, ...chaosMetadata },
         targetService: targetService,
         triggeredBy: 'nemesis-agent'
       });
     } else {
       await callFeatureFlagAPI('POST', '/api/feature_flag', {
-        flags: { errors_per_transaction: errorRate },
+        flags: { errors_per_transaction: errorRate, ...semanticFaultFlags, ...chaosMetadata },
         triggeredBy: 'nemesis-agent'
       });
     }
@@ -226,11 +334,12 @@ const increaseErrorRateRecipe: ChaosRecipe = {
     const intensity = params.intensity ?? 5;
     const newRate = Math.min(intensity / 10, 1.0);
     const targetService = params.target || 'all';
+    const semanticFaultFlags = buildSemanticFaultFlags(params, targetService);
     log.info(`👹 Increasing error rate to ${newRate} for service: ${targetService}`, { id, intensity });
 
     // Set per-service override so only the targeted service gets elevated errors
     await callFeatureFlagAPI('POST', '/api/feature_flag', {
-      flags: { errors_per_transaction: newRate },
+      flags: { errors_per_transaction: newRate, ...semanticFaultFlags },
       targetService: targetService,
       triggeredBy: 'nemesis-agent'
     });
@@ -264,6 +373,9 @@ const slowResponsesRecipe: ChaosRecipe = {
     const targetService = params.target && params.target !== 'default' ? params.target : undefined;
     log.info(`👹 Enabling slow responses`, { id, targetService: targetService || 'all' });
     const before = await callRemediationAPI('slowResponsesEnabled', true, `Nemesis: enabling slow responses${targetService ? ` on ${targetService}` : ''}`, targetService);
+    if (remediationEventMissing(before) || before?.ok === false) {
+      throw new Error(remediationErrorMessage(before, 'Nemesis inject aborted'));
+    }
     return {
       chaosId: id, type: 'slow_responses', target: targetService || 'slowResponsesEnabled',
       injectedAt: new Date().toISOString(),
@@ -287,6 +399,9 @@ const disableCircuitBreakerRecipe: ChaosRecipe = {
     const targetService = params.target && params.target !== 'default' ? params.target : undefined;
     log.info(`👹 Disabling circuit breaker`, { id, targetService: targetService || 'all' });
     const before = await callRemediationAPI('circuitBreakerEnabled', false, `Nemesis: disabling circuit breaker${targetService ? ` on ${targetService}` : ''}`, targetService);
+    if (remediationEventMissing(before) || before?.ok === false) {
+      throw new Error(remediationErrorMessage(before, 'Nemesis inject aborted'));
+    }
     return {
       chaosId: id, type: 'disable_circuit_breaker', target: targetService || 'circuitBreakerEnabled',
       injectedAt: new Date().toISOString(),
@@ -310,6 +425,9 @@ const disableCacheRecipe: ChaosRecipe = {
     const targetService = params.target && params.target !== 'default' ? params.target : undefined;
     log.info(`👹 Disabling cache`, { id, targetService: targetService || 'all' });
     const before = await callRemediationAPI('cacheEnabled', false, `Nemesis: disabling cache${targetService ? ` on ${targetService}` : ''}`, targetService);
+    if (remediationEventMissing(before) || before?.ok === false) {
+      throw new Error(remediationErrorMessage(before, 'Nemesis inject aborted'));
+    }
     return {
       chaosId: id, type: 'disable_cache', target: targetService || 'cacheEnabled',
       injectedAt: new Date().toISOString(),
@@ -321,6 +439,175 @@ const disableCacheRecipe: ChaosRecipe = {
     const targetService = ctx.revertInfo.targetService as string | undefined;
     await callRemediationAPI('cacheEnabled', ctx.revertInfo.previousValue ?? true, 'Nemesis revert: cache', targetService);
     log.info(`Reverted cache disable`, { chaosId: ctx.chaosId });
+  },
+};
+
+const dependencyTimeoutStormRecipe: ChaosRecipe = {
+  type: 'dependency_timeout_storm',
+  name: 'Dependency Timeout Storm',
+  description: 'Composite failure: enables slow responses and elevated errors to simulate timeout cascades and retry storms on a target service.',
+  async inject(params) {
+    const id = nextChaosId();
+    const intensity = params.intensity ?? 6;
+    const targetService = params.target && params.target !== 'default' ? params.target : undefined;
+    const errorRate = Math.min(Math.max(0.15 + intensity * 0.05, 0.2), 0.75);
+    log.info(`👹 Injecting dependency timeout storm`, { id, targetService: targetService || 'all', errorRate, intensity });
+
+    const slowBefore = await callRemediationAPI(
+      'slowResponsesEnabled',
+      true,
+      `Nemesis: dependency timeout storm (slow responses)${targetService ? ` on ${targetService}` : ''}`,
+      targetService,
+    );
+    const errBefore = await callRemediationAPI(
+      'errorInjectionEnabled',
+      true,
+      `Nemesis: dependency timeout storm (error injection)${targetService ? ` on ${targetService}` : ''}`,
+      targetService,
+    );
+
+    if (targetService) {
+      await callFeatureFlagAPI('POST', '/api/feature_flag', {
+        flags: { errors_per_transaction: errorRate },
+        targetService,
+        triggeredBy: 'nemesis-agent',
+      });
+    } else {
+      await callFeatureFlagAPI('POST', '/api/feature_flag', {
+        flags: { errors_per_transaction: errorRate },
+        triggeredBy: 'nemesis-agent',
+      });
+    }
+
+    if (remediationEventMissing(slowBefore) || slowBefore?.ok === false) {
+      if (targetService) {
+        await callFeatureFlagAPI('DELETE', `/api/feature_flag/service/${encodeURIComponent(targetService)}`);
+      } else {
+        await callFeatureFlagAPI('POST', '/api/feature_flag', {
+          flags: { errors_per_transaction: 0 },
+          triggeredBy: 'nemesis-agent',
+        });
+      }
+      throw new Error(remediationErrorMessage(slowBefore, 'Nemesis inject aborted'));
+    }
+
+    if (remediationEventMissing(errBefore) || errBefore?.ok === false) {
+      if (targetService) {
+        await callFeatureFlagAPI('DELETE', `/api/feature_flag/service/${encodeURIComponent(targetService)}`);
+      } else {
+        await callFeatureFlagAPI('POST', '/api/feature_flag', {
+          flags: { errors_per_transaction: 0 },
+          triggeredBy: 'nemesis-agent',
+        });
+      }
+      throw new Error(remediationErrorMessage(errBefore, 'Nemesis inject aborted'));
+    }
+
+    return {
+      chaosId: id,
+      type: 'dependency_timeout_storm',
+      target: targetService || 'all',
+      injectedAt: new Date().toISOString(),
+      revertInfo: {
+        targetService,
+        errorRate,
+        previousSlowResponses: (slowBefore as any).previousValue ?? false,
+        previousErrorInjection: (errBefore as any).previousValue ?? false,
+      },
+      status: 'active',
+    };
+  },
+  async revert(ctx) {
+    const targetService = ctx.revertInfo.targetService as string | undefined;
+    if (targetService) {
+      await callFeatureFlagAPI('DELETE', `/api/feature_flag/service/${encodeURIComponent(targetService)}`);
+    } else {
+      await callFeatureFlagAPI('POST', '/api/feature_flag', {
+        flags: { errors_per_transaction: 0 },
+        triggeredBy: 'nemesis-agent',
+      });
+    }
+
+    await callRemediationAPI(
+      'slowResponsesEnabled',
+      ctx.revertInfo.previousSlowResponses ?? false,
+      'Nemesis revert: dependency timeout storm (slow responses)',
+      targetService,
+    );
+    await callRemediationAPI(
+      'errorInjectionEnabled',
+      ctx.revertInfo.previousErrorInjection ?? false,
+      'Nemesis revert: dependency timeout storm (error injection)',
+      targetService,
+    );
+    log.info(`Reverted dependency timeout storm`, { chaosId: ctx.chaosId });
+  },
+};
+
+const latencyBrownoutRecipe: ChaosRecipe = {
+  type: 'latency_brownout',
+  name: 'Latency Brownout',
+  description: 'Composite degradation: enables slow responses and disables cache to create p95/p99 latency spikes without full outages.',
+  async inject(params) {
+    const id = nextChaosId();
+    const targetService = params.target && params.target !== 'default' ? params.target : undefined;
+    log.info(`👹 Injecting latency brownout`, { id, targetService: targetService || 'all' });
+
+    const slowBefore = await callRemediationAPI(
+      'slowResponsesEnabled',
+      true,
+      `Nemesis: latency brownout (slow responses)${targetService ? ` on ${targetService}` : ''}`,
+      targetService,
+    );
+    const cacheBefore = await callRemediationAPI(
+      'cacheEnabled',
+      false,
+      `Nemesis: latency brownout (disable cache)${targetService ? ` on ${targetService}` : ''}`,
+      targetService,
+    );
+
+    if (remediationEventMissing(slowBefore) || slowBefore?.ok === false) {
+      throw new Error(remediationErrorMessage(slowBefore, 'Nemesis inject aborted'));
+    }
+
+    if (remediationEventMissing(cacheBefore) || cacheBefore?.ok === false) {
+      await callRemediationAPI(
+        'slowResponsesEnabled',
+        (slowBefore as any).previousValue ?? false,
+        'Nemesis rollback: latency brownout recovery after partial inject',
+        targetService,
+      );
+      throw new Error(remediationErrorMessage(cacheBefore, 'Nemesis inject aborted'));
+    }
+
+    return {
+      chaosId: id,
+      type: 'latency_brownout',
+      target: targetService || 'all',
+      injectedAt: new Date().toISOString(),
+      revertInfo: {
+        targetService,
+        previousSlowResponses: (slowBefore as any).previousValue ?? false,
+        previousCacheEnabled: (cacheBefore as any).previousValue ?? true,
+      },
+      status: 'active',
+    };
+  },
+  async revert(ctx) {
+    const targetService = ctx.revertInfo.targetService as string | undefined;
+    await callRemediationAPI(
+      'slowResponsesEnabled',
+      ctx.revertInfo.previousSlowResponses ?? false,
+      'Nemesis revert: latency brownout (slow responses)',
+      targetService,
+    );
+    await callRemediationAPI(
+      'cacheEnabled',
+      ctx.revertInfo.previousCacheEnabled ?? true,
+      'Nemesis revert: latency brownout (cache)',
+      targetService,
+    );
+    log.info(`Reverted latency brownout`, { chaosId: ctx.chaosId });
   },
 };
 
@@ -416,6 +703,8 @@ export const chaosRecipes: Record<ChaosType, ChaosRecipe> = {
   slow_responses: slowResponsesRecipe,
   disable_circuit_breaker: disableCircuitBreakerRecipe,
   disable_cache: disableCacheRecipe,
+  dependency_timeout_storm: dependencyTimeoutStormRecipe,
+  latency_brownout: latencyBrownoutRecipe,
   target_company: targetCompanyRecipe,
   custom_flag: customFlagRecipe,
 };

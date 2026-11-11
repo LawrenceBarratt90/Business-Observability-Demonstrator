@@ -1,0 +1,11 @@
+fastapi==0.142.2
+uvicorn==0.54.0
+langgraph==1.2.13
+langchain-ollama==1.1.0
+opentelemetry-api==1.45.0
+opentelemetry-sdk==1.45.0
+opentelemetry-exporter-otlp-proto-http==1.45.0
+opentelemetry-instrumentation-fastapi==0.66b0
+httpx==0.28.1
+pydantic==2.13.5
+python-dotenv==1.2.4

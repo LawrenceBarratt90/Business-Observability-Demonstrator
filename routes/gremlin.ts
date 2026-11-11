@@ -5,16 +5,17 @@
 import { Router, Request, Response } from 'express';
 import {
   injectChaos, revertChaos, revertAll,
-  getActiveFaults, getAvailableRecipes, smartChaos,
+  getActiveFaults, getAvailableRecipes, smartChaos, generateSmartChaosPlan,
 } from '../agents/gremlin/gremlinAgent.js';
 import { ChaosType } from '../tools/chaos/chaosRecipes.js';
+import { prepareSmartChaosRequest } from '../utils/smartChaosContract.js';
 
 const router = Router();
 
 /* POST /inject — inject chaos on a single service via feature flags */
 router.post('/inject', async (req: Request, res: Response): Promise<void> => {
   try {
-    const { type, target, intensity, duration } = req.body;
+    const { type, target, intensity, duration, details, useLlm } = req.body;
     if (!type) { res.status(400).json({ error: 'type is required' }); return; }
     if (!target) { res.status(400).json({ error: 'target service is required' }); return; }
 
@@ -23,6 +24,8 @@ router.post('/inject', async (req: Request, res: Response): Promise<void> => {
       target,
       intensity: intensity ?? 5,
       durationMs: (duration ?? 60) * 1000,
+      details: details || {},
+      useLlm,
     });
     res.json(result);
   } catch (err) {
@@ -67,10 +70,38 @@ router.get('/recipes', (_req: Request, res: Response): void => {
 /* POST /smart — LLM-driven chaos selection */
 router.post('/smart', async (req: Request, res: Response): Promise<void> => {
   try {
-    const { goal } = req.body;
-    if (!goal) { res.status(400).json({ error: 'goal is required' }); return; }
-    const result = await smartChaos(goal);
+    const prepared = prepareSmartChaosRequest(req.body || {});
+    if (!prepared.preflight.ok) {
+      res.status(400).json({ error: 'Smart chaos preflight failed', ...prepared.preflight });
+      return;
+    }
+    const result = await smartChaos(prepared.request);
     res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
+
+/* POST /smart-plan — preview a smart chaos plan without injecting */
+router.post('/smart-plan', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const prepared = prepareSmartChaosRequest(req.body || {});
+    if (!prepared.preflight.ok) {
+      res.status(400).json({ error: 'Smart chaos preflight failed', ...prepared.preflight });
+      return;
+    }
+    const result = await generateSmartChaosPlan(prepared.request);
+    res.json({ ...result, preflight: prepared.preflight });
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
+
+/* POST /smart-preflight — normalize and validate a smart chaos request without planning */
+router.post('/smart-preflight', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const prepared = prepareSmartChaosRequest(req.body || {});
+    res.status(prepared.preflight.ok ? 200 : 400).json(prepared);
   } catch (err) {
     res.status(500).json({ error: String(err) });
   }

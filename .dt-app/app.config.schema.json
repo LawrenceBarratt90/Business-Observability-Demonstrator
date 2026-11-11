@@ -12,7 +12,7 @@
         },
         "environmentUrl": {
           "type": "string",
-          "description": "URL to the environment of the project.",
+          "description": "The target Dynatrace environment URL where the app will be deployed. Must be a valid HTTPS URL pointing to your Dynatrace tenant.",
           "format": "url",
           "errorMessage": "must contain a valid 'environmentUrl'. Please specify one in your 'app.config.(json|js|ts|cts)' file"
         },
@@ -69,7 +69,7 @@
             "production",
             "development"
           ],
-          "description": "Whether the build should be performed in production or development mode.",
+          "description": "Build environment mode affecting optimization, minification, and debugging features. Production mode enables optimizations while development mode preserves debugging info.",
           "default": "'production' when building and 'development' when using development server"
         },
         "sourceMaps": {
@@ -82,13 +82,13 @@
               "const": "all"
             }
           ],
-          "description": "Output source maps for app code and libraries. If set to 'true', only source maps for app code is included. Source maps for node_modules are included if the option is set to 'all'. By default, the option is treated as 'all' for development and 'false' for builds.",
-          "default": "undefined",
+          "description": "Controls source map generation for debugging support.\n- `true`: Generate source maps for application code only\n- `'all'`: Include source maps for both application code and node_modules\n- `false`: No source maps generated",
+          "default": "undefined (treated as 'all' for development, 'false' for production builds)",
           "errorMessage": "must be one of the following values: true, false, 'all'"
         },
         "sourceRoot": {
           "type": "string",
-          "description": "Location of source files.",
+          "description": "All source file paths are resolved relative to this directory. <sourceRoot>/{ui,api,actions,settings,documents} Is relative to project root.",
           "default": "./"
         },
         "baseHref": {
@@ -160,7 +160,7 @@
               "description": "Static asset configurations defining how files are copied and served. Each asset configuration handles different types of static resources."
             }
           },
-          "description": "UI-specific build configuration including asset management and plugin settings. Controls how frontend resources are processed and bundled. If optimize is enabled, Vite plugins from this configuration will be used for the main UI build, and ESBuild plugins will be used for widgets."
+          "description": "UI-specific build configuration including asset management and plugin settings. Controls how frontend resources are processed and bundled."
         },
         "api": {
           "type": "object",
@@ -412,14 +412,9 @@
         "mangleCache": {
           "type": "object",
           "additionalProperties": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "boolean",
-                "const": false
-              }
+            "type": "boolean",
+            "enum": [
+              false
             ]
           },
           "description": "Documentation: https://esbuild.github.io/api/#mangle-props"
@@ -975,22 +970,22 @@
       "properties": {
         "id": {
           "type": "string",
-          "description": "The unique identifier of the app. Limited to 50 characters. Must be an alphanumeric string containing only lowercase characters.",
+          "description": "Globally unique application identifier used for registration and deployment. Must be alphanumeric lowercase string, maximum 50 characters. Follow reverse domain notation (e.g., 'com.company.app').",
           "pattern": "^[a-z0-9]+(\\.[a-z0-9]+)*$",
           "maxLength": 50
         },
         "name": {
           "type": "string",
-          "description": "The name of the app. Limited to 40 characters.",
+          "description": "Human-readable application name displayed in the Dynatrace interface. Maximum 40 characters, should be descriptive and user-friendly.",
           "maxLength": 40
         },
         "version": {
           "type": "string",
-          "description": "The version of the app."
+          "description": "Semantic version string following semver specification (e.g., '1.0.0'). Used for app lifecycle management and compatibility checks."
         },
         "description": {
           "type": "string",
-          "description": "The description of the app. Limited to 80 characters.",
+          "description": "Brief application description explaining its purpose and functionality. Maximum 80 characters, displayed in app catalogs and listings.",
           "maxLength": 80
         },
         "documentTypes": {
@@ -1015,24 +1010,24 @@
         },
         "icon": {
           "type": "string",
-          "description": "Path to the app icon, can either be a .svg (recommended) or .png file. An icon will be auto-generated if no icon path is set.",
+          "description": "Path to the application icon file, relative to the project root. Supports SVG (recommended) or PNG formats. Auto-generated if not specified. Icon appears in app launchers and navigation interfaces.",
           "format": "relative-path",
           "errorMessage": "must be a relative path"
         },
         "hidden": {
           "type": "boolean",
-          "description": "Hides the listing in the App Launcher. Useful for widget apps."
+          "description": "Controls visibility in the Dynatrace App Launcher. Set to true for widget-only apps or background services that don't need launcher presence."
         },
         "intents": {
           "$ref": "#/definitions/IntentsDeclarations",
-          "description": "The list of app capabilities of handling the intents."
+          "description": "Application capabilities for handling system intents and cross-app communication. Defines what types of data and actions the app can process from other apps."
         },
         "pageTokens": {
           "type": "object",
           "additionalProperties": {
             "type": "string"
           },
-          "description": "The list of page tokens exposed by the app."
+          "description": "Named page routes exposed by the app for deep linking and navigation. Maps logical page names to URL paths within the application."
         },
         "actions": {
           "type": "array",
@@ -1073,11 +1068,11 @@
             },
             "description": "OAuth 2.0 scope definition for Dynatrace API access permissions. Defines specific API capabilities required by the application with justification."
           },
-          "description": "The list of scopes required by the app."
+          "description": "OAuth scopes required by the application for accessing Dynatrace APIs and data. Each scope must include a descriptive comment explaining its necessity."
         },
         "selfMonitoringAgent": {
           "type": "string",
-          "description": "The self monitoring agent url"
+          "description": "URL endpoint for the self-monitoring agent script. Enables application performance monitoring and diagnostics within Dynatrace."
         },
         "uiCommands": {
           "type": "object",
@@ -1395,35 +1390,35 @@
           "items": {
             "$ref": "#/definitions/DirectiveValue"
           },
-          "description": "The font-src directive specifies valid sources for fonts loaded."
+          "description": "Specifies valid sources for web fonts loaded by the application."
         },
         "img-src": {
           "type": "array",
           "items": {
             "$ref": "#/definitions/DirectiveValue"
           },
-          "description": "The img-src directive specifies valid sources of images and favicons."
+          "description": "Defines allowed sources for images and favicons used in the application. Includes img elements, CSS background images, and favicon resources."
         },
         "media-src": {
           "type": "array",
           "items": {
             "$ref": "#/definitions/DirectiveValue"
           },
-          "description": "The media-src directive specifies valid sources for loading media."
+          "description": "Controls valid sources for audio and video media content. Applies to HTML5 audio/video elements and media streaming resources."
         },
         "style-src": {
           "type": "array",
           "items": {
             "$ref": "#/definitions/DirectiveValue"
           },
-          "description": "The style-src directive specifies valid sources for stylesheets."
+          "description": "Specifies trusted sources for CSS stylesheets and style resources. Covers external stylesheets, inline styles, and CSS imports."
         },
         "script-src": {
           "type": "array",
           "items": {
             "$ref": "#/definitions/DirectiveValue"
           },
-          "description": "The script-src directive specifies valid sources for JavaScript. This includes not only URLs loaded directly into script elements, but also things like inline script event handlers (onclick) and XSLT stylesheets which can trigger script execution."
+          "description": "Defines allowed sources for JavaScript code execution and script resources. Includes external scripts, inline event handlers, eval(), and XSLT transformations. Critical for preventing XSS attacks through script injection."
         }
       },
       "additionalProperties": {
@@ -1473,11 +1468,11 @@
       "properties": {
         "value": {
           "type": "boolean",
-          "description": "Enables/disables the usage of the eval() JavaScript function in the scope of a dynatrace app function."
+          "description": "Enables/disables the usage of the eval() JavaScript function"
         },
         "comment": {
           "type": "string",
-          "description": "Additional comment to specify why the eval() function is being used."
+          "description": "Additional comment to specify why the eval() function is being used"
         }
       },
       "required": [
@@ -1581,22 +1576,22 @@
       "properties": {
         "port": {
           "type": "number",
-          "description": "Port where the app should be served.",
+          "description": "TCP port number for the development server to listen on. Choose an available port that doesn't conflict with other services.",
           "default": 3000
         },
         "host": {
           "type": "string",
-          "description": "The host IP to bind the dev server on.",
+          "description": "Network interface IP address to bind the development server. Use '127.0.0.1' for localhost only",
           "default": "127.0.0.1"
         },
         "showWarnings": {
           "type": "boolean",
-          "description": "Whether build warnings should be displayed in the dev server or not.",
+          "description": "Controls visibility of build warnings in the development server console output. Useful for debugging build issues during development.",
           "default": false
         },
         "enableCSP": {
           "type": "boolean",
-          "description": "Whether the dev server should add CSP headers to all requests. If `true`, the dev server will generate a set of default CSP Directives and add the custom CSP Directives to this set if specified. In local development, `frame-src` and `frame-ancestors` are always set to *",
+          "description": "Enables Content Security Policy (CSP) headers for enhanced security during development. When enabled, generates default CSP directives and merges with any custom directives. Frame-related directives are set to allow all sources in local development.",
           "default": true
         },
         "https": {
@@ -1615,11 +1610,11 @@
       "properties": {
         "cert": {
           "type": "string",
-          "description": "Path to SSL certificate in PEM format"
+          "description": "File system path to the SSL certificate in PEM format."
         },
         "key": {
           "type": "string",
-          "description": "Path to private key in PEM format"
+          "description": "File system path to the private key file in PEM format."
         }
       },
       "required": [

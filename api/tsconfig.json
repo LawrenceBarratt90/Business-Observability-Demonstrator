@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
     "module": "esnext",
-    "moduleResolution": "node",
+    "moduleResolution": "bundler",
     "target": "esnext",
     "resolveJsonModule": true,
     "allowSyntheticDefaultImports": true,
@@ -10,14 +10,16 @@
       "es2021.intl"
     ],
     "skipLibCheck": true,
+    "ignoreDeprecations": "5.0",
     "typeRoots": [
       "../node_modules/@dynatrace/js-runtime/types",
-      "../node_modules/@types"
+      "../node_modules/@types",
+      "../../node_modules/@dynatrace/js-runtime/types",
+      "../../node_modules/@types"
     ],
     "types": [
       "node",
-      "runtime",
-      "jest"
+      "runtime"
     ]
   }
 }

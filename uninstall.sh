@@ -103,22 +103,51 @@ else
   warn "Docker not available — skipping container cleanup"
 fi
 
-# ── 3. Remove cron job ──────────────────────────────────────
-echo -e "${BOLD}[3/5] Removing log-cleanup cron job${NC}"
+# ── 3. Stop & remove systemd service ───────────────────────
+echo -e "${BOLD}[3/5] Removing bizobs systemd service${NC}"
 
+if systemctl list-units --type service --all 2>/dev/null | grep -q "bizobs-server.service"; then
+  sudo systemctl stop bizobs-server.service 2>/dev/null || true
+  sudo systemctl disable bizobs-server.service 2>/dev/null || true
+  sudo rm -f /etc/systemd/system/bizobs-server.service
+  sudo systemctl daemon-reload
+  ok "Removed bizobs-server.service"
+else
+  ok "bizobs-server.service not found"
+fi
+
+# ── 4. Remove cron jobs & log-guard ─────────────────────────
+echo -e "${BOLD}[4/5] Removing cron jobs and log-guard${NC}"
+
+# Legacy user-crontab entry
 if command -v crontab &>/dev/null; then
   if crontab -l 2>/dev/null | grep -q "log-cleanup.sh"; then
     (crontab -l 2>/dev/null || true) | (grep -v "log-cleanup.sh" || true) | crontab -
-    ok "Removed cron job"
+    ok "Removed log-cleanup cron entry"
   else
-    ok "No cron job found"
+    ok "No legacy cron entry found"
   fi
-else
-  ok "crontab not installed — nothing to remove"
 fi
 
-# ── 4. (Optional) Remove Ollama ─────────────────────────────
-echo -e "${BOLD}[4/5] Ollama${NC}"
+# /etc/cron.d guard job
+if [[ -f /etc/cron.d/bizobs-log-guard ]]; then
+  sudo rm -f /etc/cron.d/bizobs-log-guard
+  ok "Removed /etc/cron.d/bizobs-log-guard"
+else
+  ok "No /etc/cron.d/bizobs-log-guard found"
+fi
+
+# Guard script & logrotate config
+sudo rm -f /usr/local/bin/bizobs-log-guard.sh
+sudo rm -f /etc/logrotate.d/bizobs
+ok "Removed log-guard script and logrotate config"
+
+# Temp log files
+rm -f /tmp/bizobs-server.log /tmp/ec-watchdog.log
+ok "Removed temp log files"
+
+# ── 5. (Optional) Remove Ollama ─────────────────────────────
+echo -e "${BOLD}[5/6] Ollama${NC}"
 
 if [ "$REMOVE_OLLAMA" = true ]; then
   if command -v ollama &>/dev/null; then
@@ -137,8 +166,8 @@ else
   warn "Skipped — Ollama kept (use --all to remove it too)"
 fi
 
-# ── 5. Remove project directory ─────────────────────────────
-echo -e "${BOLD}[5/5] Removing project directory${NC}"
+# ── 6. Remove project directory ─────────────────────────────
+echo -e "${BOLD}[6/6] Removing project directory${NC}"
 
 # We need to cd out before deleting our own directory
 PARENT_DIR="$(dirname "$SCRIPT_DIR")"

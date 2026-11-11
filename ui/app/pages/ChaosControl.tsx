@@ -23,6 +23,18 @@ interface ChaosConfig {
   timeout?: { enabled: boolean; duration: number };
 }
 
+const BUSINESS_GOALS = [
+  { id: 'approval_mismatch', label: 'Approval Mismatch', impact: 'compliance_risk', journey: 'bmw_finance', target: 'ApprovalDecision' },
+  { id: 'inventory_mismatch', label: 'Inventory Mismatch', impact: 'conversion_drop', journey: 'smyths_click_collect', target: 'ProductAvailabilityCheck' },
+  { id: 'zero_order_total', label: 'Zero Order Total', impact: 'revenue_loss', journey: 'smyths_click_collect', target: 'CheckoutAndPayment' },
+  { id: 'invalid_discount', label: 'Invalid Discount', impact: 'margin_erosion', journey: 'smyths_click_collect', target: 'PromotionValidation' },
+];
+
+const JOURNEYS = [
+  { id: 'bmw_finance', label: '🏦 BMW Finance Application', scenarios: ['approval_mismatch'] },
+  { id: 'smyths_click_collect', label: '🛍️ Smyths Click & Collect', scenarios: ['inventory_mismatch', 'zero_order_total', 'invalid_discount'] },
+];
+
 export const ChaosControl = () => {
   const [services, setServices] = useState<Service[]>([]);
   const [selectedService, setSelectedService] = useState('all');
@@ -30,6 +42,12 @@ export const ChaosControl = () => {
   const [chaosActive, setChaosActive] = useState(false);
   const [globalErrorRate, setGlobalErrorRate] = useState(0);
   const [activeFaults, setActiveFaults] = useState<any[]>([]);
+  
+  // Business goal chaos state
+  const [selectedJourney, setSelectedJourney] = useState('bmw_finance');
+  const [selectedGoal, setSelectedGoal] = useState('approval_mismatch');
+  const [businessChaosRunning, setBusinessChaosRunning] = useState(false);
+  const [lastBusinessChaosResult, setLastBusinessChaosResult] = useState<any>(null);
 
   useEffect(() => {
     loadServices();
@@ -97,6 +115,64 @@ export const ChaosControl = () => {
     }
   };
 
+  const runBusinessGoalChaos = async () => {
+    const goal = BUSINESS_GOALS.find(g => g.id === selectedGoal);
+    if (!goal) return;
+
+    setBusinessChaosRunning(true);
+    try {
+      // First: revert any existing chaos
+      await fetch(`${API_BASE}/gremlin/revert-all`, { method: 'POST' });
+      
+      // Second: inject the semantic chaos
+      const response = await fetch(`${API_BASE}/gremlin/inject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'enable_errors',
+          target: goal.target,
+          intensity: 9,
+          duration: 180,
+        })
+      });
+
+      if (response.ok) {
+        // Third: run a quick journey simulation to capture the result
+        const journeyPayload = goal.journey === 'bmw_finance'
+          ? {
+              journey: { companyName: 'BMW', domain: 'https://finance.bmw.com', industryType: 'Financial Services', journeyType: 'Finance Application', steps: [{ stepName: 'ApprovalDecision', serviceName: 'ApprovalDecisionService', category: 'Decisioning' }] },
+              chained: false
+            }
+          : {
+              journey: { companyName: 'Smyths Toys', domain: 'https://www.smythstoys.com', industryType: 'Retail', journeyType: 'Click and Collect', steps: [{ stepName: goal.target, serviceName: `${goal.target}Service`, category: 'Test' }] },
+              chained: false
+            };
+
+        const journeyRes = await fetch(`${API_BASE}/journey-simulation/simulate-journey`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(journeyPayload)
+        });
+
+        if (journeyRes.ok) {
+          const result = await journeyRes.json();
+          setLastBusinessChaosResult({
+            goal: selectedGoal,
+            impact: goal.impact,
+            status: 'active',
+            errorType: result?.data?.journey?.steps?.[0]?.errorType || goal.id,
+            httpStatus: result?.data?.journey?.steps?.[0]?.httpStatus || 'N/A',
+            timestamp: new Date().toLocaleTimeString(),
+          });
+        }
+      }
+    } catch (error) {
+      console.error('Failed to run business goal chaos:', error);
+    } finally {
+      setBusinessChaosRunning(false);
+    }
+  };
+
   return (
     <Page>
       <Page.Header>
@@ -154,6 +230,95 @@ export const ChaosControl = () => {
                 </Button>
               )}
             </Flex>
+          </div>
+
+          {/* Business Goal Chaos Section */}
+          <div style={{
+            padding: 24,
+            marginBottom: 24,
+            background: 'linear-gradient(135deg, rgba(230, 126, 34, 0.1) 0%, rgba(230, 126, 34, 0.05) 100%)',
+            borderRadius: 8,
+            border: '2px solid #e67e22'
+          }}>
+            <Heading level={3} style={{ marginBottom: 16, color: '#e67e22' }}>
+              🎯 Break a Business Goal
+            </Heading>
+            <Paragraph style={{ marginBottom: 20, fontSize: 14, opacity: 0.9 }}>
+              Pick a journey, pick what to break, hit go. Watch Dynatrace light up.
+            </Paragraph>
+
+            <Flex gap={16} style={{ marginBottom: 16 }} alignItems="flex-end">
+              <div style={{ flex: 1 }}>
+                <Paragraph style={{ marginBottom: 8, fontWeight: 600 }}>Journey</Paragraph>
+                <SelectV2 value={selectedJourney} onChange={(v) => {
+                  setSelectedJourney(v as string);
+                  const journey = JOURNEYS.find(j => j.id === v);
+                  if (journey && journey.scenarios.length > 0) {
+                    setSelectedGoal(journey.scenarios[0]);
+                  }
+                }}>
+                  {JOURNEYS.map(j => (
+                    <SelectV2.Option key={j.id} value={j.id}>{j.label}</SelectV2.Option>
+                  ))}
+                </SelectV2>
+              </div>
+
+              <div style={{ flex: 1 }}>
+                <Paragraph style={{ marginBottom: 8, fontWeight: 600 }}>Break This</Paragraph>
+                <SelectV2 value={selectedGoal} onChange={(v) => setSelectedGoal(v as string)}>
+                  {BUSINESS_GOALS
+                    .filter(g => {
+                      const journey = JOURNEYS.find(j => j.id === selectedJourney);
+                      return journey?.scenarios.includes(g.id);
+                    })
+                    .map(g => (
+                      <SelectV2.Option key={g.id} value={g.id}>{g.label}</SelectV2.Option>
+                    ))}
+                </SelectV2>
+              </div>
+
+              <Button
+                color="critical"
+                onClick={runBusinessGoalChaos}
+                disabled={businessChaosRunning}
+                style={{ padding: '12px 32px', fontWeight: 'bold', fontSize: 16 }}
+              >
+                {businessChaosRunning ? '⏳ Running...' : '🚀 Go'}
+              </Button>
+            </Flex>
+
+            {lastBusinessChaosResult && (
+              <div style={{
+                padding: 16,
+                background: 'rgba(255, 82, 82, 0.15)',
+                borderRadius: 6,
+                border: '1px solid rgba(255, 82, 82, 0.3)',
+                marginTop: 12
+              }}>
+                <Flex justifyContent="space-between" alignItems="center">
+                  <div>
+                    <Paragraph style={{ marginBottom: 8 }}>
+                      <Strong>💥 {BUSINESS_GOALS.find(g => g.id === lastBusinessChaosResult.goal)?.label} is breaking</Strong>
+                    </Paragraph>
+                    <Paragraph style={{ fontSize: 12, opacity: 0.8 }}>
+                      Error Type: <Strong>{lastBusinessChaosResult.errorType}</Strong> · 
+                      HTTP Status: <Strong>{lastBusinessChaosResult.httpStatus}</Strong> · 
+                      Impact: <Strong>{BUSINESS_GOALS.find(g => g.id === lastBusinessChaosResult.goal)?.impact}</Strong>
+                    </Paragraph>
+                    <Paragraph style={{ fontSize: 11, opacity: 0.6, marginTop: 4 }}>
+                      {lastBusinessChaosResult.timestamp}
+                    </Paragraph>
+                  </div>
+                  <Button 
+                    variant="default" 
+                    onClick={() => revertChaos()}
+                    style={{ padding: '8px 16px' }}
+                  >
+                    ✋ Stop
+                  </Button>
+                </Flex>
+              </div>
+            )}
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24 }}>

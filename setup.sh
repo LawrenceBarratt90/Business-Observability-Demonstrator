@@ -1,13 +1,14 @@
 #!/bin/bash
 # ============================================================
-#  Business Observability Demonstrator — One-Command Setup
+#  Business Observability Demonstrator — Legacy Host Setup
 # ============================================================
+#  Historical host-based installer. Do not use for the current pooled
+#  production deployment; use ./bizobs install from the repository root.
 #  Usage:
-#    git clone https://github.com/LawrenceBarratt90/Business-Observability-Demonstrator.git
-#    cd Dynatrace-Business-Outcome-Engine && ./setup.sh
+#    git clone https://github.com/LawrenceBarratt90/Business-Observability-Demonstrator-Internal.git
+#    cd Business-Observability-Demonstrator-Internal && ./bizobs install
 #
-#  The script will prompt you for values if setup.conf doesn't exist.
-#  Or pre-fill setup.conf and it runs non-interactively.
+#  The legacy script will prompt for setup.conf values if required.
 # ============================================================
 set -e
 
@@ -138,7 +139,7 @@ if [ "$NEED_PROMPT" = true ]; then
   # 3. API Token
   echo -e "  ${CYAN}─── 3/6: API Token ───${NC}"
   echo -e "  ${YELLOW}Dynatrace → Settings → Access Tokens → Generate new token${NC}"
-  echo -e "  ${YELLOW}Scopes: events.ingest, metrics.ingest, openTelemetryTrace.ingest, entities.read${NC}"
+  echo -e "  ${YELLOW}Scopes: events.ingest, metrics.ingest, openTelemetryTrace.ingest, entities.read, settings.read, settings.write, openpipeline.events, openpipeline.events_write${NC}"
   echo -e "  ${YELLOW}Starts with: dt0c01.${NC}"
   prompt_if_missing "API_TOKEN" "API Token:" "dt0c01.XXXX..."
   echo ""
@@ -281,6 +282,12 @@ if [ "$NEED_PROMPT" = true ]; then
 ENV_TYPE="$ENV_TYPE"
 TENANT_ID="$TENANT_ID"
 API_TOKEN="$API_TOKEN"
+DT_CONFIG_API_TOKEN="${DT_CONFIG_API_TOKEN}"
+DT_CONFIG_OAUTH_CLIENT_ID="${DT_CONFIG_OAUTH_CLIENT_ID}"
+DT_CONFIG_OAUTH_CLIENT_SECRET="${DT_CONFIG_OAUTH_CLIENT_SECRET}"
+DT_CONFIG_OAUTH_TOKEN_URL="${DT_CONFIG_OAUTH_TOKEN_URL}"
+DT_CONFIG_OAUTH_SCOPE="${DT_CONFIG_OAUTH_SCOPE}"
+DT_CONFIG_OAUTH_RESOURCE="${DT_CONFIG_OAUTH_RESOURCE}"
 DT_PLATFORM_TOKEN="$DT_PLATFORM_TOKEN"
 EC_OAUTH_CLIENT_ID="$EC_OAUTH_CLIENT_ID"
 EC_OAUTH_CLIENT_SECRET="$EC_OAUTH_CLIENT_SECRET"
@@ -426,9 +433,32 @@ else
   ok "Docker $(docker --version | awk '{print $3}' | tr -d ',')"
 fi
 
-if ! sudo docker info &>/dev/null 2>&1; then
-  sudo systemctl start docker
-fi
+ensure_docker_running() {
+  if sudo docker info &>/dev/null 2>&1; then
+    return 0
+  fi
+
+  warn "Docker daemon not reachable. Attempting to start it..."
+  sudo systemctl start docker 2>/dev/null || true
+  sudo systemctl enable docker 2>/dev/null || true
+  sleep 2
+
+  if sudo docker info &>/dev/null 2>&1; then
+    ok "Docker daemon is running"
+    return 0
+  fi
+
+  echo ""
+  echo -e "  ${RED}✗ Docker daemon is not running or not accessible.${NC}"
+  echo -e "  ${YELLOW}  Fix on target host, then rerun setup:${NC}"
+  echo "    sudo systemctl enable --now docker"
+  echo "    sudo usermod -aG docker $USER"
+  echo "    newgrp docker"
+  echo ""
+  fail "Cannot continue without Docker (required for EdgeConnect)."
+}
+
+ensure_docker_running
 
 # ── Step 2: npm install ────────────────────────────────────
 step "Step 2/6: Installing packages"
@@ -458,13 +488,35 @@ cat > "$SCRIPT_DIR/.dt-credentials.json" << EOF
 {
   "environmentUrl": "$TENANT_URL",
   "apiToken": "$API_TOKEN",
+  "configApiToken": "${DT_CONFIG_API_TOKEN:-$API_TOKEN}",
+  "configOauthClientId": "${DT_CONFIG_OAUTH_CLIENT_ID}",
+  "configOauthTokenUrl": "${DT_CONFIG_OAUTH_TOKEN_URL}",
+  "configOauthScope": "${DT_CONFIG_OAUTH_SCOPE}",
+  "configOauthResource": "${DT_CONFIG_OAUTH_RESOURCE}",
   "otelToken": "$API_TOKEN"
 }
 EOF
 ok "Created .dt-credentials.json"
 
+echo "  Applying Dynatrace configuration bundle (capture rules, service naming, OpenPipeline, primary-tags enrichment)..."
+export DT_ENVIRONMENT="$TENANT_URL"
+export DT_API_TOKEN="${DT_CONFIG_API_TOKEN:-$API_TOKEN}"
+export DT_CONFIG_OAUTH_CLIENT_ID
+export DT_CONFIG_OAUTH_CLIENT_SECRET
+export DT_CONFIG_OAUTH_TOKEN_URL
+export DT_CONFIG_OAUTH_SCOPE
+export DT_CONFIG_OAUTH_RESOURCE
+if npm run configure:dynatrace >/tmp/bizobs-dyn-config.log 2>&1; then
+  ok "Dynatrace configuration deployed"
+else
+  warn "Dynatrace configuration deploy skipped/failed (continuing setup)"
+  echo -e "  ${YELLOW}Inspect: /tmp/bizobs-dyn-config.log${NC}"
+fi
+
 # ── Step 4: EdgeConnect ────────────────────────────────────
 step "Step 4/6: Starting EdgeConnect"
+
+ensure_docker_running
 
 cat > "$SCRIPT_DIR/edgeconnect/edgeConnect.yaml" << EOF
 name: bizobs-demonstrator
@@ -489,6 +541,8 @@ sudo docker pull dynatrace/edgeconnect:latest 2>&1 | tail -1
 sudo docker run -d --restart always \
   --name "$CONTAINER_NAME" \
   --network host \
+  --log-opt max-size=50m \
+  --log-opt max-file=5 \
   --mount "type=bind,src=$SCRIPT_DIR/edgeconnect/edgeConnect.yaml,dst=/edgeConnect.yaml" \
   dynatrace/edgeconnect:latest > /dev/null
 

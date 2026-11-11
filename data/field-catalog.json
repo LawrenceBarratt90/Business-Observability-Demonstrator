@@ -1,0 +1,509 @@
+{
+  "orderTotal": {
+    "type": "numeric",
+    "category": "revenue",
+    "label": "💰 Order Total",
+    "agg": "sum",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "transactionValue": {
+    "type": "numeric",
+    "category": "revenue",
+    "label": "💰 Transaction Value",
+    "agg": "sum",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "Price": {
+    "type": "numeric",
+    "category": "revenue",
+    "label": "💲 Product Price",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "averageOrderValue": {
+    "type": "numeric",
+    "category": "revenue",
+    "label": "💵 Avg Order Value",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "singleValue",
+    "kpi": true
+  },
+  "revenuePerCustomer": {
+    "type": "numeric",
+    "category": "revenue",
+    "label": "💵 Revenue per Customer",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "singleValue",
+    "kpi": true
+  },
+  "profitMargin": {
+    "type": "numeric",
+    "category": "revenue",
+    "label": "📊 Profit Margin",
+    "agg": "avg",
+    "unit": "%",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "discountApplied": {
+    "type": "numeric",
+    "category": "revenue",
+    "label": "🏷️ Discount Applied",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "taxAmount": {
+    "type": "numeric",
+    "category": "revenue",
+    "label": "🧾 Tax Amount",
+    "agg": "sum",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "shippingCost": {
+    "type": "numeric",
+    "category": "revenue",
+    "label": "📦 Shipping Cost",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "annualRevenue": {
+    "type": "numeric",
+    "category": "revenue",
+    "label": "📈 Annual Revenue",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "singleValue",
+    "kpi": true
+  },
+  "contractValue": {
+    "type": "numeric",
+    "category": "revenue",
+    "label": "📑 Contract Value",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "customerLifetimeValue": {
+    "type": "numeric",
+    "category": "customer",
+    "label": "💎 Customer Lifetime Value",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "lifetimeValue": {
+    "type": "numeric",
+    "category": "customer",
+    "label": "💎 Lifetime Value",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "upsellPotential": {
+    "type": "numeric",
+    "category": "customer",
+    "label": "📈 Upsell Potential",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "growthPotential": {
+    "type": "numeric",
+    "category": "customer",
+    "label": "🌱 Growth Potential",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "futureValue": {
+    "type": "numeric",
+    "category": "customer",
+    "label": "🔮 Future Value",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "acquisitionCost": {
+    "type": "numeric",
+    "category": "customer",
+    "label": "💸 Acquisition Cost",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "costPerAcquisition": {
+    "type": "numeric",
+    "category": "customer",
+    "label": "💸 Cost per Acquisition",
+    "agg": "avg",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "conversionProbability": {
+    "type": "numeric",
+    "category": "conversion",
+    "label": "🎯 Conversion Probability",
+    "agg": "avg",
+    "unit": "%",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "conversionRate": {
+    "type": "numeric",
+    "category": "conversion",
+    "label": "🎯 Conversion Rate",
+    "agg": "avg",
+    "unit": "%",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "engagementScore": {
+    "type": "numeric",
+    "category": "conversion",
+    "label": "⚡ Engagement Score",
+    "agg": "avg",
+    "unit": "",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "timeToConversion": {
+    "type": "numeric",
+    "category": "conversion",
+    "label": "⏱️ Time to Conversion",
+    "agg": "avg",
+    "unit": "s",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "sessionDuration": {
+    "type": "numeric",
+    "category": "conversion",
+    "label": "⏱️ Session Duration",
+    "agg": "avg",
+    "unit": "s",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "pageViews": {
+    "type": "numeric",
+    "category": "conversion",
+    "label": "📄 Page Views",
+    "agg": "avg",
+    "unit": "",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "purchaseFrequency": {
+    "type": "numeric",
+    "category": "conversion",
+    "label": "🔄 Purchase Frequency",
+    "agg": "avg",
+    "unit": "",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "netPromoterScore": {
+    "type": "numeric",
+    "category": "satisfaction",
+    "label": "😊 Net Promoter Score",
+    "agg": "avg",
+    "unit": "",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "npsScore": {
+    "type": "numeric",
+    "category": "satisfaction",
+    "label": "😊 NPS Score",
+    "agg": "avg",
+    "unit": "",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "satisfactionRating": {
+    "type": "numeric",
+    "category": "satisfaction",
+    "label": "⭐ Satisfaction Rating",
+    "agg": "avg",
+    "unit": "",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "satisfactionScore": {
+    "type": "numeric",
+    "category": "satisfaction",
+    "label": "⭐ Satisfaction Score",
+    "agg": "avg",
+    "unit": "",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "retentionProbability": {
+    "type": "numeric",
+    "category": "satisfaction",
+    "label": "🤝 Retention Probability",
+    "agg": "avg",
+    "unit": "%",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "processingTime": {
+    "type": "numeric",
+    "category": "operations",
+    "label": "⏱️ Processing Time",
+    "agg": "avg",
+    "unit": "ms",
+    "viz": "categoricalBarChart",
+    "kpi": true
+  },
+  "operationalCost": {
+    "type": "numeric",
+    "category": "operations",
+    "label": "💸 Operational Cost",
+    "agg": "sum",
+    "unit": "$",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "efficiencyRating": {
+    "type": "numeric",
+    "category": "operations",
+    "label": "⚙️ Efficiency Rating",
+    "agg": "avg",
+    "unit": "",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "resourceUtilization": {
+    "type": "numeric",
+    "category": "operations",
+    "label": "📊 Resource Utilization",
+    "agg": "avg",
+    "unit": "%",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "complianceScore": {
+    "type": "numeric",
+    "category": "risk",
+    "label": "✅ Compliance Score",
+    "agg": "avg",
+    "unit": "",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "seasonalImpact": {
+    "type": "numeric",
+    "category": "risk",
+    "label": "📅 Seasonal Impact",
+    "agg": "avg",
+    "unit": "",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "marketShare": {
+    "type": "numeric",
+    "category": "risk",
+    "label": "📊 Market Share",
+    "agg": "avg",
+    "unit": "%",
+    "viz": "categoricalBarChart",
+    "kpi": false
+  },
+  "deviceType": {
+    "type": "string",
+    "category": "channel",
+    "label": "📱 Device Type",
+    "viz": "donutChart"
+  },
+  "browser": {
+    "type": "string",
+    "category": "channel",
+    "label": "🌐 Browser",
+    "viz": "donutChart"
+  },
+  "location": {
+    "type": "string",
+    "category": "channel",
+    "label": "📍 Location",
+    "viz": "pieChart"
+  },
+  "entryChannel": {
+    "type": "string",
+    "category": "channel",
+    "label": "📡 Entry Channel",
+    "viz": "donutChart"
+  },
+  "channel": {
+    "type": "string",
+    "category": "channel",
+    "label": "📡 Channel",
+    "viz": "donutChart"
+  },
+  "region": {
+    "type": "string",
+    "category": "channel",
+    "label": "🌍 Region",
+    "viz": "pieChart"
+  },
+  "customerIntent": {
+    "type": "string",
+    "category": "segment",
+    "label": "🎯 Customer Intent",
+    "viz": "donutChart"
+  },
+  "loyaltyStatus": {
+    "type": "string",
+    "category": "segment",
+    "label": "⭐ Loyalty Status",
+    "viz": "donutChart"
+  },
+  "loyaltyTier": {
+    "type": "string",
+    "category": "segment",
+    "label": "⭐ Loyalty Tier",
+    "viz": "donutChart"
+  },
+  "membershipStatus": {
+    "type": "string",
+    "category": "segment",
+    "label": "🏅 Membership Status",
+    "viz": "donutChart"
+  },
+  "pricingTier": {
+    "type": "string",
+    "category": "segment",
+    "label": "💎 Pricing Tier",
+    "viz": "donutChart"
+  },
+  "subscriptionLevel": {
+    "type": "string",
+    "category": "segment",
+    "label": "📋 Subscription Level",
+    "viz": "donutChart"
+  },
+  "segment": {
+    "type": "string",
+    "category": "segment",
+    "label": "👥 Customer Segment",
+    "viz": "pieChart"
+  },
+  "customerSegmentValue": {
+    "type": "string",
+    "category": "segment",
+    "label": "👥 Segment Value",
+    "viz": "donutChart"
+  },
+  "marketSegment": {
+    "type": "string",
+    "category": "segment",
+    "label": "🏢 Market Segment",
+    "viz": "pieChart"
+  },
+  "churnRisk": {
+    "type": "string",
+    "category": "risk_label",
+    "label": "⚠️ Churn Risk",
+    "viz": "donutChart"
+  },
+  "abandonmentRisk": {
+    "type": "string",
+    "category": "risk_label",
+    "label": "🚪 Abandonment Risk",
+    "viz": "donutChart"
+  },
+  "crossSellOpportunity": {
+    "type": "string",
+    "category": "risk_label",
+    "label": "🔄 Cross-Sell Opportunity",
+    "viz": "donutChart"
+  },
+  "fraudRisk": {
+    "type": "string",
+    "category": "risk_label",
+    "label": "🛡️ Fraud Risk",
+    "viz": "donutChart"
+  },
+  "riskLevel": {
+    "type": "string",
+    "category": "risk_label",
+    "label": "⚠️ Risk Level",
+    "viz": "donutChart"
+  },
+  "securityRating": {
+    "type": "string",
+    "category": "risk_label",
+    "label": "🔒 Security Rating",
+    "viz": "donutChart"
+  },
+  "competitiveAdvantage": {
+    "type": "string",
+    "category": "market",
+    "label": "🏆 Competitive Advantage",
+    "viz": "donutChart"
+  },
+  "competitorComparison": {
+    "type": "string",
+    "category": "market",
+    "label": "⚔️ Competitor Comparison",
+    "viz": "donutChart"
+  },
+  "brandLoyalty": {
+    "type": "string",
+    "category": "market",
+    "label": "❤️ Brand Loyalty",
+    "viz": "donutChart"
+  },
+  "expansionOpportunity": {
+    "type": "string",
+    "category": "market",
+    "label": "🚀 Expansion Opportunity",
+    "viz": "donutChart"
+  },
+  "marketTrend": {
+    "type": "string",
+    "category": "market",
+    "label": "📈 Market Trend",
+    "viz": "donutChart"
+  },
+  "Productname": {
+    "type": "string",
+    "category": "product",
+    "label": "📦 Product Name",
+    "viz": "categoricalBarChart"
+  },
+  "ProductId": {
+    "type": "string",
+    "category": "product",
+    "label": "🏷️ Product ID (SKU)",
+    "viz": "categoricalBarChart"
+  },
+  "ProductType": {
+    "type": "string",
+    "category": "product",
+    "label": "📂 Product Type",
+    "viz": "donutChart"
+  }
+}

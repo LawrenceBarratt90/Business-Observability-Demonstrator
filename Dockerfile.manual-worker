@@ -1,0 +1,21 @@
+FROM node:22-bookworm-slim AS dependencies
+WORKDIR /app
+COPY workers/manual/package.json workers/manual/package-lock.json ./
+RUN npm ci --omit=dev
+
+FROM node:22-bookworm-slim AS manual-worker
+WORKDIR /app
+ENV NODE_ENV=production PORT=8090
+COPY --from=dependencies --chown=node:node /app/node_modules /app/node_modules
+COPY --chown=node:node workers/manual/package.json /app/package.json
+COPY --chown=node:node workers/manual/server.js /app/workers/manual/server.js
+COPY --chown=node:node workers/manual/telemetry.js /app/workers/manual/telemetry.js
+COPY --chown=node:node workers/manual/event-sink.js /app/workers/manual/event-sink.js
+COPY --chown=node:node services/runtime/ /app/services/runtime/
+COPY --chown=node:node utils/businessChaosCatalog.cjs /app/utils/businessChaosCatalog.cjs
+COPY --chown=node:node lib/normalizers.js /app/lib/normalizers.js
+USER node
+EXPOSE 8090
+HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8090)+'/health',{signal:AbortSignal.timeout(4000)}).then(response=>process.exit(response.ok?0:1)).catch(()=>process.exit(1))"
+CMD ["node", "workers/manual/server.js"]

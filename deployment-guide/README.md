@@ -1,5 +1,7 @@
 # Business Observability Demonstrator — Deployment Guide
 
+> **Legacy guide:** this describes the old host-based deployment. For current deployment, use the root [README](../README.md) and `./bizobs install`. Do not run the bundled `deploy.sh` on a migrated production host.
+
 > **Version:** 2.9.28 · **Last updated:** February 2026
 >
 > Deploy the full Business Observability Demonstrator: Node.js server with Ollama AI, OpenTelemetry instrumentation (traces, metrics, logs), the Dynatrace AppEngine UI, and EdgeConnect tunnel — all connected to your Dynatrace environment.

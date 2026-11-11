@@ -1,7 +1,7 @@
 import express from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import eventService, { buildEventPayload, emitEvent, inferDomain } from '../services/eventService.js';
-import { ensureServiceRunning, getServiceNameFromStep, getServicePort, ensureServiceReadyForStep } from '../services/service-manager.js';
+import { ensureServiceRunning, getServiceNameFromStep, getServicePort, ensureServiceReadyForStep, recordServiceRequest } from '../services/service-manager.js';
 
 const router = express.Router();
 
@@ -168,15 +168,20 @@ router.post('/step1-chained', async (req, res) => {
     };
 
     const result = await new Promise((resolve, reject) => {
+      const startedAt = Date.now();
       const rq = http.request(options, (rs) => {
         let b = '';
         rs.on('data', c => b += c);
         rs.on('end', () => {
+          recordServiceRequest(first.serviceName, Date.now() - startedAt, rs.statusCode >= 400);
           try { resolve(JSON.parse(b || '{}')); }
           catch (e) { resolve({ raw: b, parseError: e.message }); }
         });
       });
-      rq.on('error', reject);
+      rq.on('error', (err) => {
+        recordServiceRequest(first.serviceName, Date.now() - startedAt, true);
+        reject(err);
+      });
       rq.end(JSON.stringify(payload));
     });
     res.json({ ok: true, pipeline: 'chained-child-services', result });
@@ -281,15 +286,20 @@ router.post('/full-chain', async (req, res) => {
         };
 
         const stepResult = await new Promise((resolve, reject) => {
+          const startedAt = Date.now();
           const rq = http.request(options, (rs) => {
             let b = '';
             rs.on('data', c => b += c);
             rs.on('end', () => {
+              recordServiceRequest(currentStep.serviceName, Date.now() - startedAt, rs.statusCode >= 400);
               try { resolve(JSON.parse(b || '{}')); }
               catch (e) { resolve({ raw: b, parseError: e.message }); }
             });
           });
-          rq.on('error', reject);
+          rq.on('error', (err) => {
+            recordServiceRequest(currentStep.serviceName, Date.now() - startedAt, true);
+            reject(err);
+          });
           rq.end(JSON.stringify(payload));
         });
 

@@ -13,8 +13,11 @@ const log = createLogger('librarian');
 // ─── Types ────────────────────────────────────────────────────
 
 export type EventKind =
+  | 'chaos_plan_approved'
   | 'chaos_injected'
   | 'chaos_reverted'
+  | 'chaos_verified'
+  | 'semantic_chaos_pattern'
   | 'problem_detected'
   | 'diagnosis_started'
   | 'diagnosis_complete'

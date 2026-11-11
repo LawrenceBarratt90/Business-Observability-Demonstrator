@@ -1,0 +1,60 @@
+# Dependencies
+node_modules
+**/node_modules
+
+# Build/test artifacts
+coverage
+.tmp
+tmp
+
+# Runtime and logs
+logs
+*.log
+
+# Local tooling and metadata
+.git
+.gitignore
+.vscode
+
+# Large local directories not needed in image
+backups
+Screenshots
+saved-configs
+
+# Existing container/runtime artifacts
+.service-state*.json
+.journey-loads.json*
+.port-allocations.json
+.chaos-state.json
+services/.dynamic-runners
+
+# Secrets and tenant credentials
+.env
+.env.*
+setup.conf
+.dt-credentials.json
+.dt-app/.tokens.json
+.dt-app/tokens.json
+edgeconnect/edgeConnect.yaml
+*.pem
+*.key
+.canary-secrets
+memory/history/data
+memory/vector/data
+dist/memory/history/data
+dist/memory/vector/data
+
+# Local runtimes and generated output
+.venv
+**/__pycache__
+*.pyc
+dist
+.dt-app/build
+.dt-app/logs
+.tools
+
+# Docs and guides not required at runtime
+*.md
+
+# OS/editor junk
+.DS_Store

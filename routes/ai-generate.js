@@ -37,6 +37,115 @@ const OLLAMA_OBSERVER_MODEL = process.env.OLLAMA_OBSERVER_MODEL || process.env.O
 const OLLAMA_OBSERVER_ENABLED = String(process.env.OLLAMA_OBSERVER_ENABLED || 'true').toLowerCase() !== 'false';
 const DYNATRACE_ASSIST_MODEL = process.env.DYNATRACE_ASSIST_MODEL || 'gpt-4.1';
 
+function estimateTokens(text) {
+  return Math.max(0, Math.ceil(String(text || '').length / 4));
+}
+
+// ── POST /api/ai-generate/emit-span ─────────────────────────────────────
+// Emits a GenAI span directly, without requiring GitHub Models or Ollama calls.
+router.post('/emit-span', async (req, res) => {
+  const {
+    prompt,
+    completion,
+    model = 'manual-span-emitter',
+    provider = 'custom',
+    system = 'custom',
+    operation = 'chat',
+    promptTokens,
+    completionTokens,
+    durationMs,
+    status = 'ok',
+    metadata = {},
+  } = req.body || {};
+
+  if (!prompt && !completion) {
+    return res.status(400).json({
+      success: false,
+      error: 'At least one of prompt or completion is required',
+    });
+  }
+
+  const pText = String(prompt || '');
+  const cText = String(completion || '');
+  const resolvedPromptTokens = Number.isFinite(Number(promptTokens)) ? Number(promptTokens) : estimateTokens(pText);
+  const resolvedCompletionTokens = Number.isFinite(Number(completionTokens)) ? Number(completionTokens) : estimateTokens(cText);
+  const resolvedDurationMs = Number.isFinite(Number(durationMs)) ? Math.max(0, Number(durationMs)) : 1;
+  const spanName = `${operation} ${model}`;
+
+  const span = _tracer.startSpan(spanName, {
+    kind: SpanKind.CLIENT,
+    attributes: {
+      'gen_ai.system': String(system || 'custom'),
+      'gen_ai.provider.name': String(provider || 'custom'),
+      'gen_ai.operation.name': String(operation || 'chat'),
+      'gen_ai.operation.kind': String(operation || 'chat'),
+      'gen_ai.request.model': String(model || 'manual-span-emitter'),
+      'gen_ai.response.model': String(model || 'manual-span-emitter'),
+      'gen_ai.prompt.0.role': 'user',
+      'gen_ai.prompt.0.content': pText.substring(0, 4096),
+      'gen_ai.completion.0.role': 'assistant',
+      'gen_ai.completion.0.content': cText.substring(0, 4096),
+      'gen_ai.usage.input_tokens': resolvedPromptTokens,
+      'gen_ai.usage.output_tokens': resolvedCompletionTokens,
+      'gen_ai.usage.prompt_tokens': resolvedPromptTokens,
+      'gen_ai.usage.completion_tokens': resolvedCompletionTokens,
+      'gen_ai.response.duration_ms': resolvedDurationMs,
+      ...Object.fromEntries(
+        Object.entries(metadata || {}).map(([k, v]) => [String(k), String(v)])
+      ),
+    },
+  });
+
+  if (pText) {
+    span.addEvent('gen_ai.content.prompt', {
+      'gen_ai.prompt': JSON.stringify([{ role: 'user', content: pText.substring(0, 8192) }]),
+    });
+  }
+
+  if (cText) {
+    span.addEvent('gen_ai.content.completion', {
+      'gen_ai.completion': JSON.stringify([{ role: 'assistant', content: cText.substring(0, 8192) }]),
+    });
+  }
+
+  const metricAttrs = {
+    'gen_ai.system': String(system || 'custom'),
+    'gen_ai.provider.name': String(provider || 'custom'),
+    'gen_ai.request.model': String(model || 'manual-span-emitter'),
+    'gen_ai.operation.name': String(operation || 'chat'),
+  };
+
+  _tokenCounter.add(resolvedPromptTokens, { ...metricAttrs, 'gen_ai.token.type': 'input' });
+  _tokenCounter.add(resolvedCompletionTokens, { ...metricAttrs, 'gen_ai.token.type': 'output' });
+  _durationHist.record(resolvedDurationMs, metricAttrs);
+  _requestCounter.add(1, { ...metricAttrs, 'gen_ai.response.status': status === 'error' ? 'error' : 'ok' });
+
+  if (status === 'error') {
+    span.setStatus({ code: SpanStatusCode.ERROR, message: 'Manual GenAI span marked as error' });
+  } else {
+    span.setStatus({ code: SpanStatusCode.OK });
+  }
+  span.end();
+
+  return res.json({
+    success: true,
+    data: {
+      emitted: true,
+      genai: {
+        system,
+        provider,
+        model,
+        operation,
+        promptTokens: resolvedPromptTokens,
+        completionTokens: resolvedCompletionTokens,
+        totalTokens: resolvedPromptTokens + resolvedCompletionTokens,
+        durationMs: resolvedDurationMs,
+        status,
+      },
+    },
+  });
+});
+
 // ── POST /api/ai-generate/dynatrace-assist ──────────────────────────────
 // Model-backed assistant path used by Step 1 (C-Suite analysis).
 router.post('/dynatrace-assist', async (req, res) => {

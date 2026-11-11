@@ -11,7 +11,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
-export type AgentName = 'nemesis' | 'fixit' | 'librarian' | 'system' | 'otel' | 'nemesis-scheduler' | 'problem-detector' | 'dt-events' | 'workflow-webhook';
+export type AgentName = 'nemesis' | 'fixit' | 'librarian' | 'system' | 'otel' | 'nemesis-scheduler' | 'problem-detector' | 'dt-events' | 'workflow-webhook' | 'finance' | 'operations' | 'support' | 'ceo' | 'grail';
 
 interface LogEntry {
   timestamp: string;
@@ -51,6 +51,11 @@ const AGENT_ICONS: Record<AgentName, string> = {
   'problem-detector': '🔍',
   'dt-events': '📊',
   'workflow-webhook': '🔗',
+  finance: '💰',
+  operations: '⚙️',
+  support: '🛟',
+  ceo: '👔',
+  grail: '🔎',
 };
 
 function formatConsole(entry: LogEntry): string {

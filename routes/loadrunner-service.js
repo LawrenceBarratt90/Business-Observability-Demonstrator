@@ -2,7 +2,70 @@ import express from 'express';
 import http from 'http';
 import https from 'https';
 import crypto from 'crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { JourneyLoadStore, JourneyLoadCapacity, journeyLoadKey, journeyMemoryBudget } from '../lib/journey-load-state.js';
+import { runtimeStatePath } from '../lib/runtime-state.js';
+import { captureFields } from '../services/field-repo.js';
 const router = express.Router();
+const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const loadStore = new JourneyLoadStore(process.env.BIZOBS_JOURNEY_LOAD_STATE_FILE || runtimeStatePath(projectRoot, '.journey-loads.json'));
+const capacity = new JourneyLoadCapacity({
+  manual: Number(process.env.LOADRUNNER_MANUAL_CONCURRENCY || 16),
+  agentic: Number(process.env.LOADRUNNER_AGENTIC_CONCURRENCY || 2),
+});
+const maxActiveJourneys = Number(process.env.LOADRUNNER_MAX_ACTIVE_JOURNEYS || 100);
+const memoryBudget = journeyMemoryBudget();
+const stepMemoryMiB = {
+  manual: Number(process.env.LOADRUNNER_MANUAL_STEP_MEMORY_MB || 80),
+  agentic: Number(process.env.LOADRUNNER_AGENTIC_STEP_MEMORY_MB || 96),
+};
+if (!Number.isInteger(maxActiveJourneys) || maxActiveJourneys < 1 ||
+    Object.values(stepMemoryMiB).some(value => !Number.isFinite(value) || value <= 0)) {
+  throw new Error('Journey and memory limits must be positive numbers');
+}
+const reservedMemory = () => 512 * 1024 * 1024 + [...activeLoadTests.values()]
+  .reduce((total, test) => total + test.memoryReservation, 0);
+let shuttingDown = false;
+
+async function schedulerRequest(endpoint, body) {
+  const token = process.env.SCHEDULER_AUTH_TOKEN_FILE
+    ? fs.readFileSync(process.env.SCHEDULER_AUTH_TOKEN_FILE, 'utf8').trim() : process.env.SCHEDULER_AUTH_TOKEN;
+  if (!token) throw new Error('Scheduler authentication is not configured');
+  const response = await fetch(new URL(endpoint, process.env.BIZOBS_SCHEDULER_URL), {
+    method: body === undefined ? 'GET' : 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || `Scheduler HTTP ${response.status}`);
+  return data;
+}
+
+router.use(async (req, res, next) => {
+  if (!process.env.BIZOBS_SCHEDULER_URL) return next();
+  try {
+    if (req.method === 'GET' && req.path === '/status') return res.json(await schedulerRequest('/v1/loads'));
+    if (req.method === 'POST' && req.path === '/start') {
+      if (shuttingDown || global.stoppingEverything) return res.status(409).json({ error: 'Controller is stopping' });
+      const { journey, ratePerMinute, durationSeconds, durationMinutes, duration } = req.body;
+      const seconds = durationSeconds ?? (durationMinutes !== undefined ? Number(durationMinutes) * 60 : duration);
+      const result = await schedulerRequest('/v1/loads/start', { journey, ratePerMinute, durationSeconds: seconds });
+      try { captureFields(journey.companyName, journey.journeyType, journey.additionalFields || {},
+        journey.steps.map(step => step.serviceName), journey.steps.map(step => step.stepName)); }
+      catch (error) { console.warn('[scheduler] Field schema capture failed:', error.message); }
+      return res.json(result);
+    }
+    if (req.method === 'POST' && req.path === '/stop') {
+      if (!req.body.loadTestId) return res.status(400).json({ error: 'loadTestId required' });
+      return res.json(await schedulerRequest('/v1/loads/stop', { key: req.body.loadTestId }));
+    }
+    if (req.method === 'POST' && req.path === '/stop-all') return res.json(await schedulerRequest('/v1/loads/stop', {}));
+    return res.status(404).json({ error: 'Unknown durable load operation' });
+  } catch {
+    return res.status(503).json({ error: 'Durable load scheduler operation failed; load state was not confirmed' });
+  }
+});
 
 // Feature flag config cache - refreshed periodically from the API
 let _featureFlagCache = { regenerate_every_n_transactions: 100 };
@@ -31,17 +94,24 @@ setInterval(() => {
   });
   req.on('error', () => { /* ignore */ });
   req.end();
-}, 30000);
+}, 30000).unref();
 
 // Active load tests in memory
 const activeLoadTests = new Map();
+
+function getLoadKey(journey) {
+  return journeyLoadKey(journey);
+}
 
 /**
  * Start a load test using journey data from UI
  * This replaces the old static test-config.json approach
  */
 router.post('/start', (req, res) => {
-  const { journey, ratePerMinute = 2, duration } = req.body;
+  const { journey, ratePerMinute = 2, duration, durationMinutes, durationSeconds } = req.body;
+  if (shuttingDown || global.stoppingEverything) {
+    return res.status(409).json({ error: 'Server is stopping; load was not started.' });
+  }
   
   if (!journey || !journey.steps || journey.steps.length === 0) {
     return res.status(400).json({ 
@@ -51,13 +121,71 @@ router.post('/start', (req, res) => {
   
   const loadTestId = `load_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const companyName = journey.companyName || 'Unknown';
+  const loadKey = getLoadKey(journey);
+  const existingTest = [...activeLoadTests.values()].find(test => test.loadKey === loadKey);
+  if (existingTest) {
+    return res.json({
+      success: true,
+      loadTestId: existingTest.id,
+      companyName,
+      ratePerMinute: existingTest.ratePerMinute,
+      durationSeconds: existingTest.duration,
+      alreadyActive: true,
+      message: `Load test already active for ${companyName} / ${journey.journeyType || 'journey'}`,
+      stepsCount: journey.steps.length
+    });
+  }
+  if (activeLoadTests.size >= maxActiveJourneys) {
+    return res.status(429).json({ error: `Active journey limit reached (${maxActiveJourneys}).` });
+  }
+  if (!['manual', 'agentic'].includes(journey.executionEngine || 'manual')) {
+    return res.status(400).json({ error: 'executionEngine must be manual or agentic.' });
+  }
+  const memoryReservation = journey.steps.length * stepMemoryMiB[journey.executionEngine || 'manual'] * 1024 * 1024;
+  if (reservedMemory() + memoryReservation > memoryBudget) {
+    return res.status(429).json({ error: 'Worker memory budget reached. Increase worker capacity before starting more journeys.',
+      memoryBudgetMiB: Math.floor(memoryBudget / 1024 / 1024),
+      reservedMemoryMiB: Math.floor(reservedMemory() / 1024 / 1024) });
+  }
+  const requestedRate = Number(ratePerMinute);
+  if (!Number.isFinite(requestedRate) || requestedRate <= 0) {
+    return res.status(400).json({ error: 'ratePerMinute must be a finite number greater than zero.' });
+  }
+
+  const isAgentic = journey.executionEngine === 'agentic';
+  const configuredAgenticMax = Number(process.env.LOADRUNNER_AGENTIC_MAX_RATE_PER_MINUTE || 1);
+  const agenticMax = Number.isFinite(configuredAgenticMax) && configuredAgenticMax > 0
+    ? configuredAgenticMax
+    : 1;
+  const manualMax = Number(process.env.LOADRUNNER_MANUAL_MAX_RATE_PER_MINUTE || 60);
+  if (!Number.isFinite(manualMax) || manualMax <= 0) {
+    return res.status(500).json({ error: 'Manual rate limit must be a positive number.' });
+  }
+  const effectiveRate = Math.min(requestedRate, isAgentic ? agenticMax : manualMax);
+  const requestedDurationSeconds = durationSeconds !== undefined
+    ? Number(durationSeconds)
+    : durationMinutes !== undefined
+      ? Number(durationMinutes) * 60
+      : duration === undefined
+        ? null
+        : Number(duration);
+  if (requestedDurationSeconds !== null &&
+      (!Number.isFinite(requestedDurationSeconds) || requestedDurationSeconds <= 0)) {
+    return res.status(400).json({ error: 'durationSeconds or durationMinutes must be greater than zero.' });
+  }
+  const endAt = requestedDurationSeconds ? Date.now() + requestedDurationSeconds * 1000 : null;
+  try {
+    loadStore.upsert({ journey, ratePerMinute: effectiveRate, endAt });
+  } catch (error) {
+    return res.status(500).json({ error: `Cannot persist journey load: ${error.message}` });
+  }
   
   console.log(`[LoadRunner] Starting load test ${loadTestId} for ${companyName}`);
-  console.log(`[LoadRunner] Rate: ${ratePerMinute} requests/minute`);
+  console.log(`[LoadRunner] Rate: ${effectiveRate} requests/minute${isAgentic ? ` (requested ${requestedRate}, AI cap ${agenticMax})` : ''}`);
   console.log(`[LoadRunner] Journey: ${journey.steps.length} steps`);
   
   // Calculate interval in ms
-  const intervalMs = Math.floor(60000 / ratePerMinute);
+  const intervalMs = Math.floor(60000 / effectiveRate);
   
   // Customer profiles for diversity
   const customerProfiles = [
@@ -77,17 +205,37 @@ router.post('/start', (req, res) => {
   let iterationCount = 0;
   let successCount = 0;
   let errorCount = 0;
+  let skippedCount = 0;
+  let inFlight = false;
+  let stopped = false;
+  let currentRequest = null;
+  const faultInjectionEnabled = process.env.LOADRUNNER_FAULT_INJECTION_ENABLED === 'true';
+  let errorsCurrentlyEnabled = faultInjectionEnabled;
   
-  // Track feature flag toggle for this test
-  let errorsCurrentlyEnabled = true;
-  
-  // Main load generation loop
-  const intervalId = setInterval(async () => {
+  // Main load generation loop. Start one journey immediately so a newly
+  // started test produces visible traffic before its first interval elapses.
+  const runIteration = async release => {
+    if (stopped || shuttingDown || global.stoppingEverything) {
+      release();
+      return;
+    }
+    inFlight = true;
+    let completed = false;
+    const finish = successful => {
+      if (completed) return;
+      completed = true;
+      inFlight = false;
+      currentRequest = null;
+      release();
+      if (successful) successCount++;
+      else errorCount++;
+    };
     iterationCount++;
+    try {
     
     // 🚦 Feature Flag Toggle: Every N transactions, flip the error injection
     const triggerThreshold = globalFeatureFlagConfig().regenerate_every_n_transactions || 100;
-    if (iterationCount > 0 && iterationCount % triggerThreshold === 0) {
+    if (faultInjectionEnabled && iterationCount > 0 && iterationCount % triggerThreshold === 0) {
       errorsCurrentlyEnabled = !errorsCurrentlyEnabled;
       const flagAction = errorsCurrentlyEnabled ? 'enabled' : 'disabled';
       
@@ -215,6 +363,9 @@ router.post('/start', (req, res) => {
     
     // Make HTTP request to journey simulation
     const postData = JSON.stringify(payload);
+    const requestTimeout = journey.executionEngine === 'agentic'
+      ? Number(process.env.LOADRUNNER_AGENTIC_TIMEOUT_MS || 300000)
+      : Number(process.env.LOADRUNNER_MANUAL_TIMEOUT_MS || 60000);
     const options = {
       hostname: 'localhost',
       port: process.env.MAIN_SERVER_PORT || 8080,
@@ -227,66 +378,83 @@ router.post('/start', (req, res) => {
         'x-load-test-id': loadTestId,
         'x-correlation-id': correlationId
       },
-      timeout: 60000
+      timeout: requestTimeout
     };
     
     const req = http.request(options, (httpRes) => {
-      let data = '';
-      httpRes.on('data', chunk => data += chunk);
+      httpRes.resume();
+      httpRes.on('error', () => finish(false));
+      httpRes.on('aborted', () => finish(false));
       httpRes.on('end', () => {
         if (httpRes.statusCode === 200) {
-          successCount++;
+          finish(true);
           console.log(`[LoadRunner] ✅ ${journeyId} - ${customer.name} (${customer.tier}) - ${priority} - Success ${successCount}/${iterationCount}`);
         } else {
-          errorCount++;
+          finish(false);
           console.error(`[LoadRunner] ❌ ${journeyId} - Error ${httpRes.statusCode}`);
         }
       });
     });
+    currentRequest = req;
     
     req.on('error', (err) => {
-      errorCount++;
+      finish(false);
       console.error(`[LoadRunner] ❌ ${journeyId} - Request error:`, err.message);
     });
     
     req.on('timeout', () => {
-      errorCount++;
+      finish(false);
       console.error(`[LoadRunner] ⏱️ ${journeyId} - Timeout`);
       req.destroy();
     });
     
     req.write(postData);
     req.end();
+    } catch (error) {
+      finish(false);
+      console.error(`[LoadRunner] Iteration failed: ${error.message}`);
+    }
     
-  }, intervalMs);
+  };
+  const scheduleIteration = () => {
+    if (stopped || shuttingDown || global.stoppingEverything) return;
+    if (!capacity.enqueue(loadKey, journey.executionEngine, runIteration)) skippedCount++;
+  };
+  const intervalId = setInterval(scheduleIteration, intervalMs);
   
   // Store load test info
   const loadTest = {
     id: loadTestId,
     journey,
     companyName,
-    ratePerMinute,
+    loadKey,
+    memoryReservation,
+    ratePerMinute: effectiveRate,
     intervalMs,
     intervalId,
     startTime: new Date().toISOString(),
-    duration,
-    getStats: () => ({ iterationCount, successCount, errorCount })
+    duration: requestedDurationSeconds,
+    durationTimer: null,
+    cancel: () => { stopped = true; capacity.cancel(loadKey); currentRequest?.destroy(); },
+    getStats: () => ({ iterationCount, successCount, errorCount, skippedCount, inFlight })
   };
   
   activeLoadTests.set(loadTestId, loadTest);
+  scheduleIteration();
   
   // Auto-stop after duration if specified
-  if (duration) {
-    setTimeout(() => {
+  if (requestedDurationSeconds) {
+    loadTest.durationTimer = setTimeout(() => {
       stopLoadTest(loadTestId);
-    }, duration * 1000);
+    }, requestedDurationSeconds * 1000);
   }
   
   res.json({
     success: true,
     loadTestId,
     companyName,
-    ratePerMinute,
+    ratePerMinute: effectiveRate,
+    durationSeconds: requestedDurationSeconds,
     message: `Load test started for ${companyName}`,
     stepsCount: journey.steps.length
   });
@@ -328,6 +496,8 @@ router.get('/status', (req, res) => {
     tests.push({
       id,
       companyName: test.companyName,
+      journeyType: test.journey.journeyType || test.journey.journeyName || 'journey',
+      executionEngine: test.journey.executionEngine || 'manual',
       ratePerMinute: test.ratePerMinute,
       startTime: test.startTime,
       runtime,
@@ -335,6 +505,9 @@ router.get('/status', (req, res) => {
       iterations: stats.iterationCount,
       success: stats.successCount,
       errors: stats.errorCount,
+      skipped: stats.skippedCount,
+      inFlight: stats.inFlight,
+      queued: capacity.pending.has(test.loadKey),
       successRate: stats.iterationCount > 0 ? 
         ((stats.successCount / stats.iterationCount) * 100).toFixed(2) + '%' : 'N/A'
     });
@@ -342,6 +515,13 @@ router.get('/status', (req, res) => {
   
   res.json({
     activeTests: tests.length,
+    maxActiveJourneys,
+    capacity: capacity.status(),
+    memory: {
+      budgetMiB: Math.floor(memoryBudget / 1024 / 1024),
+      reservedMiB: Math.floor(reservedMemory() / 1024 / 1024),
+      stepEstimatesMiB: stepMemoryMiB,
+    },
     tests
   });
 });
@@ -351,10 +531,7 @@ router.get('/status', (req, res) => {
  */
 router.post('/stop-all', (req, res) => {
   const stoppedCount = activeLoadTests.size;
-  
-  for (const loadTestId of activeLoadTests.keys()) {
-    stopLoadTest(loadTestId);
-  }
+  stopJourneyLoads();
   
   res.json({
     success: true,
@@ -363,14 +540,17 @@ router.post('/stop-all', (req, res) => {
 });
 
 // Helper function to stop a load test
-function stopLoadTest(loadTestId) {
+function stopLoadTest(loadTestId, { preserveDesiredState = false } = {}) {
   const test = activeLoadTests.get(loadTestId);
   
   if (!test) {
     return null;
   }
   
+  if (!preserveDesiredState) loadStore.remove(test.loadKey);
   clearInterval(test.intervalId);
+  clearTimeout(test.durationTimer);
+  test.cancel();
   activeLoadTests.delete(loadTestId);
   
   const stats = test.getStats();
@@ -380,6 +560,51 @@ function stopLoadTest(loadTestId) {
   console.log(`[LoadRunner] Runtime: ${runtime}s, Iterations: ${stats.iterationCount}, Success: ${stats.successCount}, Errors: ${stats.errorCount}`);
   
   return { test, stats };
+}
+
+export async function stopJourneyLoads({ companyName, journeyType, runtime, preserveDesiredState = false } = {}) {
+  if (preserveDesiredState) shuttingDown = true;
+  if (process.env.BIZOBS_SCHEDULER_URL) {
+    if (preserveDesiredState) return;
+    return schedulerRequest('/v1/loads/stop', { companyName, journeyType, mode: runtime ? runtime === 'python-langgraph' ? 'agentic' : 'manual' : undefined });
+  }
+  const matches = journey =>
+    (!companyName || journey.companyName === companyName) &&
+    (!journeyType || String(journey.journeyType || journey.journeyName || '').trim().toLowerCase() === String(journeyType).trim().toLowerCase()) &&
+    (!runtime || (journey.executionEngine === 'agentic' ? 'python-langgraph' : 'node') === runtime);
+  for (const test of [...activeLoadTests.values()]) {
+    if (matches(test.journey)) stopLoadTest(test.id, { preserveDesiredState });
+  }
+  if (!preserveDesiredState) {
+    for (const load of loadStore.list()) {
+      if (matches(load.journey)) loadStore.remove(journeyLoadKey(load.journey));
+    }
+  }
+}
+
+export async function restoreJourneyLoads(port) {
+  if (process.env.BIZOBS_SCHEDULER_URL) {
+    await schedulerRequest('/v1/loads');
+    console.log('[startup-restore] Durable scheduler owns restoration; local timers disabled');
+    return;
+  }
+  for (const load of loadStore.list()) {
+    const remainingSeconds = load.endAt ? (load.endAt - Date.now()) / 1000 : undefined;
+    if (remainingSeconds !== undefined && remainingSeconds <= 0) continue;
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/loadrunner-service/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ journey: load.journey, ratePerMinute: load.ratePerMinute, durationSeconds: remainingSeconds }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+      console.log(`[startup-restore] Restored ${load.journey.companyName} / ${load.journey.journeyType} (${load.journey.executionEngine || 'manual'})`);
+    } catch (error) {
+      console.error(`[startup-restore] Failed to restore ${load.journey.companyName} / ${load.journey.journeyType}: ${error.message}`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
 }
 
 export default router;

@@ -1,21 +1,19 @@
 #!/bin/bash
 # ============================================================
-#  Business Observability Demonstrator — Deploy Script
+#  Business Observability Demonstrator — Bootstrap Script
 # ============================================================
 #
-#  Usage (after git clone/pull):
-#    bash deploy.sh
-#    bash deploy.sh --dt-url https://abc123.live.dynatrace.com \
-#                   --dt-token dt0c01.XXX \
-#                   --otel-token dt0c01.YYY
+#  Internal bootstrap used by ./bizobs install. Production operators should
+#  run ./bizobs, not this script directly; it temporarily starts the legacy
+#  host backend before the guarded container cutover.
 #
-#  This script handles everything:
+#  Bootstrap responsibilities:
 #    0. Pre-flight checks (disk space, git, Docker)
 #    1. Checks Node.js (installs if missing)
 #    2. Runs npm install + TypeScript build
 #    3. Prompts for Dynatrace credentials → .dt-credentials.json + .env
 #    4. Creates runtime directories
-#    5. Starts the server with OpenTelemetry instrumentation
+#    5. Starts the temporary legacy server for guarded migration
 #    6. (Optional) Deploys the Dynatrace AppEngine UI
 #    7. (Optional) Sets up EdgeConnect Docker tunnel
 #    8. (Optional) Installs Dynatrace OneAgent for full-stack monitoring
@@ -44,6 +42,12 @@ fail() { echo -e "  ${RED}❌ $1${NC}"; exit 1; }
 # ── Parse CLI args ──
 DT_URL=""
 DT_API_TOKEN=""
+DT_CONFIG_API_TOKEN=""
+DT_CONFIG_OAUTH_CLIENT_ID=""
+DT_CONFIG_OAUTH_CLIENT_SECRET=""
+DT_CONFIG_OAUTH_TOKEN_URL=""
+DT_CONFIG_OAUTH_SCOPE=""
+DT_CONFIG_OAUTH_RESOURCE=""
 DT_OTEL_TOKEN=""
 APP_OAUTH_CLIENT_ID=""
 APP_OAUTH_CLIENT_SECRET=""
@@ -59,6 +63,12 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --dt-url)           DT_URL="$2"; shift 2 ;;
     --dt-token)         DT_API_TOKEN="$2"; shift 2 ;;
+    --dt-config-token)  DT_CONFIG_API_TOKEN="$2"; shift 2 ;;
+    --dt-config-oauth-id) DT_CONFIG_OAUTH_CLIENT_ID="$2"; shift 2 ;;
+    --dt-config-oauth-secret) DT_CONFIG_OAUTH_CLIENT_SECRET="$2"; shift 2 ;;
+    --dt-config-oauth-token-url) DT_CONFIG_OAUTH_TOKEN_URL="$2"; shift 2 ;;
+    --dt-config-oauth-scope) DT_CONFIG_OAUTH_SCOPE="$2"; shift 2 ;;
+    --dt-config-oauth-resource) DT_CONFIG_OAUTH_RESOURCE="$2"; shift 2 ;;
     --otel-token)       DT_OTEL_TOKEN="$2"; shift 2 ;;
     --app-oauth-id)     APP_OAUTH_CLIENT_ID="$2"; shift 2 ;;
     --app-oauth-secret) APP_OAUTH_CLIENT_SECRET="$2"; shift 2 ;;
@@ -75,6 +85,12 @@ while [[ $# -gt 0 ]]; do
       echo "Options:"
       echo "  --dt-url URL              Dynatrace environment URL"
       echo "  --dt-token TOKEN          Dynatrace API token (problems.read, metrics.read, etc.)"
+      echo "  --dt-config-token TOKEN   Optional API token for Dynatrace config writes (settings/openpipeline scopes)"
+      echo "  --dt-config-oauth-id ID   Optional OAuth client ID for Dynatrace config writes"
+      echo "  --dt-config-oauth-secret SECRET Optional OAuth client secret for Dynatrace config writes"
+      echo "  --dt-config-oauth-token-url URL Optional OAuth token endpoint"
+      echo "  --dt-config-oauth-scope SCOPE Optional OAuth scope override"
+      echo "  --dt-config-oauth-resource URN Optional OAuth resource override"
       echo "  --otel-token TOKEN        Dynatrace OTel ingest token (traces, metrics, logs ingest)"
       echo "  --app-oauth-id ID         AppEngine deploy OAuth client ID"
       echo "  --app-oauth-secret SECRET AppEngine deploy OAuth client secret"
@@ -246,7 +262,7 @@ else
   if [[ -z "$DT_API_TOKEN" ]]; then
     echo ""
     echo -e "  ${BOLD}Enter your Dynatrace API token${NC}"
-    echo -e "  ${CYAN}(needs: problems.read, metrics.read, logs.read, entities.read)${NC}"
+    echo -e "  ${CYAN}(needs: problems.read, metrics.read, logs.read, entities.read, settings.read, settings.write, openpipeline.events, openpipeline.events_write)${NC}"
     read -rp "  → " DT_API_TOKEN
   fi
 
@@ -266,6 +282,11 @@ else
 {
   "environmentUrl": "$DT_URL",
   "apiToken": "$DT_API_TOKEN",
+  "configApiToken": "${DT_CONFIG_API_TOKEN:-$DT_API_TOKEN}",
+  "configOauthClientId": "${DT_CONFIG_OAUTH_CLIENT_ID}",
+  "configOauthTokenUrl": "${DT_CONFIG_OAUTH_TOKEN_URL}",
+  "configOauthScope": "${DT_CONFIG_OAUTH_SCOPE}",
+  "configOauthResource": "${DT_CONFIG_OAUTH_RESOURCE}",
   "otelToken": "$DT_OTEL_TOKEN",
   "configuredAt": "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)",
   "configuredBy": "deploy-script"
@@ -280,6 +301,21 @@ CREDSEOF
     sed -i "s|\"environmentUrl\": \"[^\"]*\"|\"environmentUrl\": \"${DT_APPS_URL}/\"|g" app.config.json 2>/dev/null || true
     ok "Updated app.config.json → ${DT_APPS_URL}"
   fi
+
+  echo "  Applying Dynatrace configuration bundle (capture rules, service naming, OpenPipeline, primary-tags enrichment)..."
+  export DT_ENVIRONMENT="$DT_URL"
+  export DT_API_TOKEN="${DT_CONFIG_API_TOKEN:-$DT_API_TOKEN}"
+  export DT_CONFIG_OAUTH_CLIENT_ID
+  export DT_CONFIG_OAUTH_CLIENT_SECRET
+  export DT_CONFIG_OAUTH_TOKEN_URL
+  export DT_CONFIG_OAUTH_SCOPE
+  export DT_CONFIG_OAUTH_RESOURCE
+  if npm run configure:dynatrace >/tmp/bizobs-dyn-config.log 2>&1; then
+    ok "Dynatrace configuration deployed"
+  else
+    warn "Dynatrace configuration deploy skipped/failed (continuing setup)"
+    echo -e "  ${YELLOW}Inspect: /tmp/bizobs-dyn-config.log${NC}"
+  fi
 fi
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -287,6 +323,7 @@ fi
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 step 4 "Preparing runtime"
 
+bash scripts/configure-smartscape-token.sh --if-missing
 mkdir -p logs services/.dynamic-runners public/assets saved-configs
 ok "Directories created"
 
@@ -312,7 +349,7 @@ sleep 1
 step 5 "Starting BizObs Demonstrator with OpenTelemetry"
 
 truncate -s 0 logs/server.log 2>/dev/null || true
-if command -v systemctl >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && { [[ "${BIZOBS_CONTAINER_BOOTSTRAP:-false}" == "true" ]] || sudo -n true >/dev/null 2>&1; }; then
   bash scripts/install-systemd-service.sh --enable --restart >/dev/null
   echo "  Started via systemd: bizobs-server.service"
 else
@@ -403,6 +440,13 @@ fi
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # Step 7: EdgeConnect (Docker tunnel)
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# Ensure bizobs-demonstrator resolves to localhost so the EdgeConnect container
+# (which uses --network host) can forward AppEngine requests to the local server.
+if ! grep -q "bizobs-demonstrator" /etc/hosts 2>/dev/null; then
+  echo "127.0.0.1 bizobs-demonstrator" | sudo tee -a /etc/hosts > /dev/null
+  ok "Added 'bizobs-demonstrator' to /etc/hosts → 127.0.0.1"
+fi
+
 step 7 "EdgeConnect (Dynatrace ↔ server tunnel)"
 
 if [[ -n "$SKIP_EDGECONNECT" ]]; then
@@ -572,6 +616,8 @@ ECEOF
     sudo docker run -d --restart always \
       --name "$CONTAINER_NAME" \
       --network host \
+      --log-opt max-size=50m \
+      --log-opt max-file=5 \
       --mount "type=bind,src=${EC_YAML_PATH},dst=/edgeConnect.yaml" \
       dynatrace/edgeconnect:latest 2>&1
 
@@ -641,9 +687,7 @@ echo -e "${GREEN}${BOLD}╚═════════════════�
 echo ""
 echo -e "  ${BOLD}Server URL:${NC}     http://$(hostname -I 2>/dev/null | awk '{print $1}' || echo localhost):8080"
 echo -e "  ${BOLD}Health check:${NC}   curl http://localhost:8080/api/health"
-echo -e "  ${BOLD}Logs:${NC}           tail -f logs/server.log"
-echo -e "  ${BOLD}Stop:${NC}           bash stop.sh"
-echo -e "  ${BOLD}Restart:${NC}        bash stop.sh && bash deploy.sh"
+echo -e "  ${BOLD}Next:${NC}           ./bizobs install (guarded container migration)"
 echo ""
 if [[ -n "$DT_URL" ]]; then
   echo -e "  ${BOLD}Dynatrace:${NC}      $DT_URL"

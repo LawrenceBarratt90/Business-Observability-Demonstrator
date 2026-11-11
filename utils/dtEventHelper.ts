@@ -21,6 +21,8 @@ function loadCredentialsFile(): { environmentUrl?: string; apiToken?: string } {
     const __filename = fileURLToPath(import.meta.url);
     const __dirname = dirname(__filename);
     const candidates = [
+      ...(process.env.DT_CREDENTIALS_FILE ? [process.env.DT_CREDENTIALS_FILE] : []),
+      ...(process.env.BIZOBS_STATE_DIR ? [join(process.env.BIZOBS_STATE_DIR, '.dt-credentials.json')] : []),
       join(__dirname, '..', '.dt-credentials.json'),
       join(__dirname, '..', '..', '.dt-credentials.json'),
       join(process.cwd(), '.dt-credentials.json'),
@@ -57,6 +59,15 @@ export interface DynatraceEventResult {
   error?: string;
 }
 
+export type ChaosLifecyclePhase =
+  | 'planned'
+  | 'inject_started'
+  | 'inject_completed'
+  | 'auto_revert_scheduled'
+  | 'rollback_started'
+  | 'rollback_completed'
+  | 'failed';
+
 function escapeSelectorValue(value: string): string {
   return String(value || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
@@ -69,8 +80,7 @@ function buildChaosEntitySelectors(target: string): string[] {
 
   const safe = escapeSelectorValue(t);
   return [
-    `type(PROCESS_GROUP_INSTANCE),entityName.contains("${safe}")`,
-    `type(SERVICE),entityName.contains("${safe}")`,
+    `type(SERVICE),entityName.equals("${safe}")`,
   ];
 }
 
@@ -140,6 +150,15 @@ export async function sendDynatraceEvent(
     if (options.entitySelector) {
       eventPayload.entitySelector = options.entitySelector;
     }
+    const target = String(options.properties?.['config.target'] || options.properties?.['chaos.target'] || '').trim();
+    if (process.env.BIZOBS_DEFAULT_POOLED_EXECUTION === 'true' && target && target !== 'all' && target !== 'default') {
+      const id = (globalThis as any).resolveLogicalServiceId?.(target);
+      if (!id) return { success: false, error: 'Target service not yet detected; wait for service discovery.' };
+      delete eventPayload.entitySelector;
+      Object.assign(eventPayload.properties as Record<string, unknown>, {
+        'dt.smartscape.service': id, 'dt.smartscape_source.id': id, 'dt.smartscape_source.type': 'SERVICE',
+      });
+    }
 
     log.debug('Sending Dynatrace event', {
       type: options.eventType,
@@ -167,6 +186,12 @@ export async function sendDynatraceEvent(
 
         body = await response.text();
         if (response.ok) {
+          const ingest = JSON.parse(body) as { reportCount?: number; eventIngestResults?: Array<{ status: string }> };
+          const reports = ingest.eventIngestResults || [];
+          if (!ingest.reportCount || reports.length === 0 || reports.some(report => report.status !== 'OK')) {
+            return { success: false, status: response.status, body,
+              error: reports.map(report => report.status).join(', ') || 'no_event_reports' };
+          }
           log.info('Dynatrace event sent successfully', {
             status: response.status,
             title: options.title,
@@ -305,6 +330,50 @@ export async function sendChaosRevertEvent(
 }
 
 /**
+ * Send a chaos lifecycle event for experiment phase transitions.
+ */
+export async function sendChaosLifecycleEvent(
+  chaosId: string,
+  phase: ChaosLifecyclePhase,
+  target: string,
+  details: Record<string, unknown> = {},
+): Promise<DynatraceEventResult> {
+  const selectors = buildChaosEntitySelectors(target);
+  const baseEvent: Omit<DynatraceEventOptions, 'entitySelector'> = {
+    eventType: 'CUSTOM_INFO',
+    title: `Chaos Lifecycle: ${phase} (${target})`,
+    description: `Chaos lifecycle transition ${phase} for ${target}. Change ID: ${chaosId}.`,
+    source: 'nemesis-agent',
+    keepOpen: false,
+    properties: {
+      'chaos.change.id': chaosId,
+      'chaos.lifecycle.phase': phase,
+      'chaos.target': target,
+      ...details,
+    },
+  };
+
+  if (selectors.length === 0) {
+    return sendDynatraceEvent(baseEvent);
+  }
+
+  const results = await Promise.all(
+    selectors.map((selector) => sendDynatraceEvent({ ...baseEvent, entitySelector: selector }))
+  );
+  const primary = results.find((r) => r.success) || results[0] || { success: false, error: 'no_results' };
+  return {
+    ...primary,
+    success: results.some((r) => r.success),
+    body: JSON.stringify({
+      primaryStatus: primary.status,
+      sent: results.length,
+      successCount: results.filter((r) => r.success).length,
+      statuses: results.map((r) => r.status ?? null),
+    }),
+  };
+}
+
+/**
  * Check if Dynatrace integration is configured.
  */
 export function isDynatraceConfigured(): boolean {
@@ -318,5 +387,6 @@ export default {
   sendDynatraceEvent,
   sendChaosEvent,
   sendChaosRevertEvent,
+  sendChaosLifecycleEvent,
   isDynatraceConfigured,
 };

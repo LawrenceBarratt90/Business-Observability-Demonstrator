@@ -18,12 +18,12 @@ const {
 } = require('./dynatrace-error-helper.js');
 const http = require('http');
 const crypto = require('crypto');
+const businessChaosCatalog = require('../../utils/businessChaosCatalog.cjs');
 
 // 🚦 FEATURE FLAG AUTO-REGENERATION TRACKER
-let correlationIdCounter = 0;
-let currentFeatureFlags = {};
-let journeySteps = [];
-let lastRegenerationCount = 0;
+function createFeatureState() {
+  return { correlationIdCounter: 0, currentFeatureFlags: {}, journeySteps: [], lastRegenerationCount: 0 };
+}
 
 // Default error rate configuration (can be overridden via payload or global API)
 const DEFAULT_ERROR_CONFIG = {
@@ -32,6 +32,36 @@ const DEFAULT_ERROR_CONFIG = {
   errors_per_minute: 0,         // No errors by default
   regenerate_every_n_transactions: 100  // Regenerate flags every 100 transactions
 };
+
+function buildSemanticFaultException(processedPayload, currentStepName) {
+  const additionalFields = processedPayload.additionalFields || {};
+  const faultType = String(additionalFields.semanticFaultType || '').trim().toLowerCase();
+  if (!faultType || additionalFields.semanticFaultEmitException !== true) {
+    return null;
+  }
+  const targetStep = String(additionalFields.semanticFaultStepName || '').trim().toLowerCase();
+  if (targetStep && targetStep !== String(currentStepName || '').trim().toLowerCase()) {
+    return null;
+  }
+
+  const definition = businessChaosCatalog.getBusinessChaosDefinition(faultType, additionalFields.semanticFaultField);
+  const exceptionClass = String(additionalFields.semanticFaultExceptionClass || definition?.exceptionClass || 'BusinessChaosRuleError').trim();
+  const exceptionMessage = String(additionalFields.semanticFaultExceptionMessage || `Business chaos triggered ${faultType} at ${currentStepName}`).trim();
+  const httpStatus = Number(additionalFields.semanticFaultHttpStatus || definition?.httpStatus || 422);
+  const error = new ChaosError(exceptionMessage, exceptionClass, httpStatus);
+
+  return {
+    error,
+    metadata: {
+      faultType,
+      field: String(additionalFields.semanticFaultField || definition?.defaultField || '').trim(),
+      value: additionalFields.semanticFaultValue,
+      businessImpact: String(additionalFields.semanticFaultBusinessImpact || definition?.businessImpact || '').trim(),
+      category: String(additionalFields.semanticFaultExceptionCategory || definition?.exceptionCategory || 'business_rule_violation').trim(),
+      httpStatus,
+    },
+  };
+}
 
 // Fetch error config from main server — passes service name for per-service targeting
 // If this service has a targeted override (from Nemesis chaos), only IT gets the elevated rate
@@ -46,15 +76,9 @@ async function fetchGlobalErrorConfig(myFullServiceName, myBaseServiceName) {
     }
     const queryParams = params.length > 0 ? `?${params.join('&')}` : '';
     
-    const options = {
-      hostname: '127.0.0.1',
-      port: process.env.MAIN_SERVER_PORT || 8080,
-      path: `/api/feature_flag${queryParams}`,
-      method: 'GET',
-      timeout: 500
-    };
-    
-    const req = http.request(options, (res) => {
+    const endpoint = new URL(`/api/feature_flag${queryParams}`, process.env.CONTROLLER_URL || `http://127.0.0.1:${process.env.MAIN_SERVER_PORT || 8080}`);
+    const transport = endpoint.protocol === 'https:' ? require('https') : http;
+    const req = transport.request(endpoint, { method: 'GET', timeout: 500 }, (res) => {
       let data = '';
       res.on('data', chunk => data += chunk);
       res.on('end', () => {
@@ -62,7 +86,7 @@ async function fetchGlobalErrorConfig(myFullServiceName, myBaseServiceName) {
           const response = JSON.parse(data);
           if (response.success && response.flags) {
             console.log('📥 [Feature Flags] Fetched from main server:', response.flags);
-            resolve(response.flags);
+            resolve({ ...response.flags, targetedServiceOverride: Boolean(response.serviceOverrides) });
           } else {
             resolve(DEFAULT_ERROR_CONFIG);
           }
@@ -87,7 +111,8 @@ async function fetchGlobalErrorConfig(myFullServiceName, myBaseServiceName) {
 }
 
 // Auto-regenerate feature flags based on volume
-function checkAndRegenerateFeatureFlags(journeyData, errorConfig = DEFAULT_ERROR_CONFIG) {
+function checkAndRegenerateFeatureFlags(journeyData, errorConfig = DEFAULT_ERROR_CONFIG, state) {
+  let { correlationIdCounter, currentFeatureFlags, journeySteps, lastRegenerationCount } = state;
   correlationIdCounter++;
   
   // Store journey steps for first request - check multiple payload shapes
@@ -119,6 +144,7 @@ function checkAndRegenerateFeatureFlags(journeyData, errorConfig = DEFAULT_ERROR
     lastRegenerationCount = correlationIdCounter;
   }
   
+  Object.assign(state, { correlationIdCounter, currentFeatureFlags, journeySteps, lastRegenerationCount });
   return currentFeatureFlags;
 }
 
@@ -411,6 +437,10 @@ function normalizeDynatraceTags(activeServiceName, activeStepName) {
   tags = ensureTag(tags, 'domain', domain);
   tags = ensureTag(tags, 'journeyType', journeyType);
   tags = ensureTag(tags, 'stepName', step);
+  tags = ensureTag(tags, 'primary_tags.company', company);
+  tags = ensureTag(tags, 'primary_tags.journey_type', journeyType);
+  tags = ensureTag(tags, 'primary_tags.domain', domain);
+  tags = ensureTag(tags, 'primary_tags.industry', industry);
   process.env.DT_TAGS = tags.trim();
 }
 
@@ -448,7 +478,12 @@ function createStepService(serviceName, stepName) {
   const properServiceName = String(serviceName || '').trim() || getServiceNameFromStep(stepName);
   normalizeDynatraceTags(properServiceName, stepName);
   
-  createService(properServiceName, (app) => {
+  return createService(properServiceName, app => mountStepService(app, properServiceName, stepName));
+}
+
+function mountStepService(app, serviceName, stepName, options = {}) {
+    const properServiceName = String(serviceName || '').trim() || getServiceNameFromStep(stepName);
+    const featureState = createFeatureState();
     // Add error handling middleware
     app.use(errorHandlingMiddleware(properServiceName));
     
@@ -519,6 +554,33 @@ function createStepService(serviceName, stepName) {
           console.error(`[${properServiceName}] Step error detected:`, stepError.message);
           throw stepError;
         }
+
+        const fullServiceName = options.pooled ? properServiceName : process.env.FULL_SERVICE_NAME || properServiceName;
+        const baseServiceName = options.pooled ? payload.baseServiceName || properServiceName : process.env.SERVICE_NAME || process.env.DT_SERVICE_NAME || properServiceName;
+        const globalConfig = await fetchGlobalErrorConfig(fullServiceName, baseServiceName);
+        const semanticConfig = Object.fromEntries(
+          Object.entries(globalConfig || {}).filter(([key]) => (
+            key === 'hasError'
+            || key === 'errorType'
+            || key === 'errorMessage'
+            || key === 'httpStatus'
+            || key === 'errorSeverity'
+            || key === 'approvalStatus'
+            || key === 'approvalValidation'
+            || key === 'approvalSource'
+            || key.startsWith('chaos')
+            || key.startsWith('semanticFault')
+          ))
+        );
+
+        if (Object.keys(semanticConfig).length > 0) {
+          processedPayload.additionalFields = {
+            ...(processedPayload.additionalFields || {}),
+            ...semanticConfig,
+          };
+        }
+
+        const semanticFaultException = buildSemanticFaultException(processedPayload, currentStepName);
         
         // Extract trace context from incoming request headers
         const incomingTraceParent = req.headers['traceparent'];
@@ -625,17 +687,8 @@ function createStepService(serviceName, stepName) {
       
       // Fetch error config for THIS service (per-service targeting from Nemesis)
       // Check BOTH full service name (compound) AND base service name (clean)
-      const fullServiceName = process.env.FULL_SERVICE_NAME || properServiceName;
-      const baseServiceName = process.env.SERVICE_NAME || process.env.DT_SERVICE_NAME || properServiceName;
-      const globalConfig = await fetchGlobalErrorConfig(fullServiceName, baseServiceName);
-      
       // Extract error configuration from payload (allows override) or use global
-      const errorConfig = {
-        errors_per_transaction: payload.errorConfig?.errors_per_transaction ?? globalConfig.errors_per_transaction,
-        errors_per_visit: payload.errorConfig?.errors_per_visit ?? globalConfig.errors_per_visit,
-        errors_per_minute: payload.errorConfig?.errors_per_minute ?? globalConfig.errors_per_minute,
-        regenerate_every_n_transactions: payload.errorConfig?.regenerate_every_n_transactions ?? globalConfig.regenerate_every_n_transactions
-      };
+      const errorConfig = resolveRuntimeErrorConfig(payload.errorConfig, globalConfig);
       
       // Log if global config is being used (indicates Dynatrace control)
       if (!payload.errorConfig && globalConfig.errors_per_transaction !== DEFAULT_ERROR_CONFIG.errors_per_transaction) {
@@ -643,21 +696,21 @@ function createStepService(serviceName, stepName) {
       }
       
       // Check if errors are disabled (errors_per_transaction = 0)
+      let featureFlags = globalConfig.targetedServiceOverride ? {} : payload.featureFlags || {};
       if (errorConfig.errors_per_transaction === 0) {
         console.log(`⏸️  [Feature Flags] Errors disabled (errors_per_transaction=0) - Self-healing active!`);
         featureFlags = {};
       } else {
         // Check and regenerate feature flags every N transactions
-        let featureFlags = payload.featureFlags || {};
-        if (Object.keys(featureFlags).length === 0) {
+        if (Object.keys(featureFlags).length === 0 && !globalConfig.targetedServiceOverride) {
           // Use auto-generated flags if none provided
-          featureFlags = checkAndRegenerateFeatureFlags(payload, errorConfig);
-        } else {
+          featureFlags = checkAndRegenerateFeatureFlags(payload, errorConfig, featureState);
+        } else if (!globalConfig.targetedServiceOverride) {
           // Still track and potentially regenerate even with provided flags
-          const regeneratedFlags = checkAndRegenerateFeatureFlags(payload, errorConfig);
+          const regeneratedFlags = checkAndRegenerateFeatureFlags(payload, errorConfig, featureState);
           if (Object.keys(regeneratedFlags).length > 0) {
             featureFlags = regeneratedFlags;
-            console.log(`🔄 [Feature Flags] Using regenerated flags (transaction: ${correlationIdCounter})`);
+            console.log(`🔄 [Feature Flags] Using regenerated flags (transaction: ${featureState.correlationIdCounter})`);
           }
         }
         
@@ -727,6 +780,107 @@ function createStepService(serviceName, stepName) {
       const processingTime = errorInjected ? 
         Math.floor(Math.random() * 2000) + 3000 : // 3-5s for errors
         Math.floor(Math.random() * 200) + 100;    // 100-300ms normal
+
+      if (semanticFaultException) {
+        const { error: realError, metadata } = semanticFaultException;
+
+        await new Promise(resolve => setTimeout(resolve, processingTime));
+
+        console.error(`🚨 [${properServiceName}] SEMANTIC BUSINESS EXCEPTION: ${realError.message}`);
+        console.error(`🚨 [${properServiceName}] Fault Type: ${metadata.faultType} | Field: ${metadata.field} | HTTP ${metadata.httpStatus}`);
+
+        addCustomAttributes({
+          'journey.step': currentStepName,
+          'journey.service': properServiceName,
+          'journey.correlationId': correlationId,
+          'journey.company': processedPayload.companyName || 'unknown',
+          'journey.domain': processedPayload.domain || 'unknown',
+          'journey.industryType': processedPayload.industryType || 'unknown',
+          'journey.processingTime': processingTime,
+          'error.occurred': true,
+          'error.category': metadata.category,
+          'error.type': metadata.faultType,
+          'error.http_status': metadata.httpStatus,
+          'business.fault.type': metadata.faultType,
+          'business.fault.field': metadata.field,
+          'business.fault.impact': metadata.businessImpact,
+        });
+
+        reportError(realError, {
+          'journey.step': currentStepName,
+          'service.name': properServiceName,
+          'correlation.id': correlationId,
+          'http.status': metadata.httpStatus,
+          'error.category': metadata.category,
+          'business.fault.type': metadata.faultType,
+          'business.fault.field': metadata.field,
+          'business.fault.impact': metadata.businessImpact,
+        });
+
+        markSpanAsFailed(realError, {
+          'journey.step': currentStepName,
+          'service.name': properServiceName,
+          'correlation.id': correlationId,
+          'http.status': metadata.httpStatus,
+          'error.category': metadata.category,
+          'business.fault.type': metadata.faultType,
+        });
+
+        sendErrorEvent('semantic_business_fault', realError, {
+          stepName: currentStepName,
+          serviceName: properServiceName,
+          correlationId,
+          httpStatus: metadata.httpStatus,
+          faultType: metadata.faultType,
+          faultField: metadata.field,
+          businessImpact: metadata.businessImpact,
+        });
+
+        res.setHeader('x-trace-error', 'true');
+        res.setHeader('x-error-type', realError.name);
+        res.setHeader('x-business-fault-type', metadata.faultType);
+        res.setHeader('x-journey-failed', 'true');
+        res.setHeader('x-http-status', String(metadata.httpStatus));
+        res.setHeader('x-correlation-id', correlationId);
+        res.setHeader('x-dynatrace-trace-id', traceId);
+        res.setHeader('x-dynatrace-span-id', spanId);
+        const traceId32 = traceId.substring(0, 32).padEnd(32, '0');
+        const spanId16 = spanId.substring(0, 16).padEnd(16, '0');
+        res.setHeader('traceparent', `00-${traceId32}-${spanId16}-01`);
+
+        realError.responsePayload = {
+          ...processedPayload,
+          stepName: currentStepName,
+          service: properServiceName,
+          status: 'error',
+          correlationId,
+          processingTime,
+          pid: process.pid,
+          timestamp: new Date().toISOString(),
+          error_occurred: true,
+          traceError: true,
+          httpStatus: metadata.httpStatus,
+          semanticFault: {
+            type: metadata.faultType,
+            field: metadata.field,
+            value: metadata.value,
+            businessImpact: metadata.businessImpact,
+          },
+          chaosOutcome: globalConfig.targetedServiceOverride === true,
+          chaosId: globalConfig.chaosId,
+          chaosType: globalConfig.chaosType,
+          chaosExpiresAt: globalConfig.chaosExpiresAt,
+          chaosTargetServiceId: globalConfig.chaosTargetServiceId,
+          _traceInfo: {
+            failed: true,
+            errorMessage: realError.message,
+            errorType: realError.name,
+            httpStatus: metadata.httpStatus,
+            requestCorrelationId: correlationId,
+          },
+        };
+        return next(realError);
+      }
 
       // 🚨 If error injected by feature flag, record a REAL exception on the OTel span
       // so Dynatrace captures span.events[].exception.* for DQL queries
@@ -834,6 +988,11 @@ function createStepService(serviceName, stepName) {
           timestamp: new Date().toISOString(),
           error_occurred: true,
           error: errorInjected,
+          chaosOutcome: true,
+          chaosId: globalConfig.chaosId,
+          chaosType: globalConfig.chaosType,
+          chaosExpiresAt: globalConfig.chaosExpiresAt,
+          chaosTargetServiceId: globalConfig.chaosTargetServiceId,
           journeyTrace,
           traceError: true,
           httpStatus,
@@ -938,7 +1097,7 @@ function createStepService(serviceName, stepName) {
           console.log(`[${properServiceName}] 🔗 NO STEPS ARRAY in payload - cannot chain!`);
         }
 
-        if (nextStepName && nextServiceName) {
+        if (!options.pooled && nextStepName && nextServiceName) {
           try {
             await new Promise(r => setTimeout(r, thinkTimeMs));
             // Use pre-computed port map for direct service-to-service calls
@@ -956,6 +1115,16 @@ function createStepService(serviceName, stepName) {
             
             // Priority 2: Fallback to main server ensure-service call (legacy path)
             if (!nextServicePort) {
+              // Resolve the next step before building the fallback request so
+              // the category is available without hitting a TDZ.
+              let nextStepData = null;
+              if (payload.steps && Array.isArray(payload.steps)) {
+                nextStepData = payload.steps.find(step =>
+                  step.stepName === nextStepName ||
+                  step.name === nextStepName ||
+                  step.serviceName === nextServiceName
+                );
+              }
               try {
                 const adminPort = process.env.MAIN_SERVER_PORT || '8080';
                 nextServicePort = await new Promise((resolve, reject) => {
@@ -991,11 +1160,11 @@ function createStepService(serviceName, stepName) {
                 console.error(`[${properServiceName}] Failed to get next service port:`, e.message);
               }
             }
-            // Look up next step's specific data
+            // Look up next step's specific data for the normal port-map path.
             let nextStepData = null;
             if (payload.steps && Array.isArray(payload.steps)) {
-              nextStepData = payload.steps.find(step => 
-                step.stepName === nextStepName || 
+              nextStepData = payload.steps.find(step =>
+                step.stepName === nextStepName ||
                 step.name === nextStepName ||
                 step.serviceName === nextServiceName
               );
@@ -1207,7 +1376,7 @@ function createStepService(serviceName, stepName) {
         timestamp: new Date().toISOString()
       });
     });
-  });
+    return featureState;
 }
 
 // Generate dynamic metadata based on step name
@@ -1288,7 +1457,13 @@ function generateStepMetadata(stepName) {
   };
 }
 
-module.exports = { createStepService };
+function resolveRuntimeErrorConfig(payloadConfig, globalConfig) {
+  const preferred = globalConfig.targetedServiceOverride ? globalConfig : payloadConfig || {};
+  return Object.fromEntries(['errors_per_transaction', 'errors_per_visit', 'errors_per_minute', 'regenerate_every_n_transactions']
+    .map(key => [key, preferred[key] ?? globalConfig[key] ?? DEFAULT_ERROR_CONFIG[key]]));
+}
+
+module.exports = { createStepService, mountStepService, createFeatureState, resolveRuntimeErrorConfig };
 
 // Auto-start the service when this file is run directly
 if (require.main === module) {

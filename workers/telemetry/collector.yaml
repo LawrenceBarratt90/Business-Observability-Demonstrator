@@ -1,0 +1,43 @@
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  bearertokenauth/tenant:
+    scheme: Api-Token
+    filename: /run/secrets/dynatrace-ingest-token
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 96
+    spike_limit_mib: 32
+  batch:
+    timeout: 1s
+    send_batch_size: 128
+    send_batch_max_size: 512
+
+exporters:
+  otlp_http/dynatrace:
+    endpoint: ${env:DT_OTLP_BASE_URL}
+    auth:
+      authenticator: bearertokenauth/tenant
+    sending_queue:
+      enabled: true
+      num_consumers: 1
+      queue_size: 64
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 60s
+
+service:
+  extensions: [health_check, bearertokenauth/tenant]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/dynatrace]

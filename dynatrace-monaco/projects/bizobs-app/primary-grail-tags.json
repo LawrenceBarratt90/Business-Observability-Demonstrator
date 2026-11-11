@@ -1,0 +1,38 @@
+{
+  "schemaId": "builtin:openpipeline.primary-grail-tag",
+  "scope": "environment",
+  "rules": [
+    {
+      "ruleName": "BizObs company",
+      "enabled": true,
+      "keepFields": true,
+      "matchingCondition": "(bizobs.worker.pool == \"manual\" or bizobs.worker.pool == \"agentic\") and isNotNull(bizobs.primary.company)",
+      "primaryTagFieldName": "company",
+      "sourceFields": [{ "fieldExpression": "bizobs.primary.company" }]
+    },
+    {
+      "ruleName": "BizObs journey type",
+      "enabled": true,
+      "keepFields": true,
+      "matchingCondition": "(bizobs.worker.pool == \"manual\" or bizobs.worker.pool == \"agentic\") and isNotNull(bizobs.primary.journey_type)",
+      "primaryTagFieldName": "journey_type",
+      "sourceFields": [{ "fieldExpression": "bizobs.primary.journey_type" }]
+    },
+    {
+      "ruleName": "BizObs domain",
+      "enabled": true,
+      "keepFields": true,
+      "matchingCondition": "(bizobs.worker.pool == \"manual\" or bizobs.worker.pool == \"agentic\") and isNotNull(bizobs.primary.domain)",
+      "primaryTagFieldName": "domain",
+      "sourceFields": [{ "fieldExpression": "bizobs.primary.domain" }]
+    },
+    {
+      "ruleName": "BizObs industry",
+      "enabled": true,
+      "keepFields": true,
+      "matchingCondition": "(bizobs.worker.pool == \"manual\" or bizobs.worker.pool == \"agentic\") and isNotNull(bizobs.primary.industry)",
+      "primaryTagFieldName": "industry",
+      "sourceFields": [{ "fieldExpression": "bizobs.primary.industry" }]
+    }
+  ]
+}

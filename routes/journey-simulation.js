@@ -1,21 +1,67 @@
 import express from 'express';
 import http from 'http';
 import crypto, { randomBytes } from 'crypto';
+import { context, propagation } from '@opentelemetry/api';
 import fs from 'fs';
 import path from 'path';
-import { ensureServiceRunning, getServicePort, getServiceNameFromStep, getChildServices, getChildServiceMeta, stopServicesForCompany, stopAllServices } from '../services/service-manager.js';
+import { ensureServiceRunning, getServicePort, getServiceNameFromStep, getChildServices, getChildServiceMeta, stopServicesForCompany, stopAllServices, recordServiceRequest } from '../services/service-manager.js';
 import loadRunnerManager from '../scripts/continuous-loadrunner.js';
 // Import transaction tracking for volume-based chaos triggering
 import { recordTransaction } from '../dist/agents/gremlin/autonomousScheduler.js';
 // Import field repository — captures bizevent field schemas for Ollama AI tiles
 import { captureFields } from '../services/field-repo.js';
+import { runtimeConfig } from '../config/runtime-config.js';
+import businessChaosCatalog from '../utils/businessChaosCatalog.cjs';
+// Import Ollama step executor for agentic journeys
+import { executeJourneyWithOllama } from '../services/ollama-step-executor.js';
+import { executeManualJourney, executeAgenticJourney, registerPooledJourney, shouldRegisterPooledJourney } from '../services/worker-execution.js';
 
 const router = express.Router();
+const journeyLogger = process.env.BIZOBS_VERBOSE_JOURNEY_LOGS === 'true' ? console : { log() {} };
 
 // ============ CONTINUOUS JOURNEY GENERATION ============
 // Track active continuous journeys by company
 const activeContinuousJourneys = new Map();
+const activeAgenticJourneyLoads = new Map();
 const CONTINUOUS_GEN_STATE_FILE = path.join(process.cwd(), 'logs', 'continuous-generation-state.json');
+
+function getAgenticLoadKey(journey) {
+  return `${journey.companyName || 'DefaultCompany'}::${journey.journeyType || journey.journeyName || 'agentic'}`;
+}
+
+function startAgenticJourneyLoad(journey, customerProfile, additionalFields, traceMetadata) {
+  const key = getAgenticLoadKey(journey);
+  const payload = {
+    journey: { ...journey, executionEngine: 'agentic' },
+    customerProfile,
+    additionalFields,
+    traceMetadata,
+  };
+  fetch(`http://127.0.0.1:${process.env.PORT || 8080}/api/loadrunner-service/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-ui-autoload': 'true' },
+    body: JSON.stringify({
+      journey: payload.journey,
+      ratePerMinute: Number(process.env.BIZOBS_AGENTIC_JOURNEY_RATE_PER_MINUTE || 1)
+    }),
+  }).then(async response => {
+    const result = await response.json();
+    journeyLogger.log(`[agentic-load] ${response.ok ? 'Started' : 'Failed'} ${key}: ${JSON.stringify(result)}`);
+  }).catch(error => console.warn(`[agentic-load] ${key} failed: ${error.message}`));
+  return true;
+}
+
+function stopAgenticJourneyLoad(companyName) {
+  let stopped = 0;
+  for (const [key, state] of activeAgenticJourneyLoads.entries()) {
+    if (companyName && !key.startsWith(`${companyName}::`)) continue;
+    state.stopped = true;
+    if (state.timeoutId) clearTimeout(state.timeoutId);
+    activeAgenticJourneyLoads.delete(key);
+    stopped++;
+  }
+  return stopped;
+}
 
 // Save continuous generation state to disk
 function saveContinuousGenState() {
@@ -35,10 +81,10 @@ function restoreContinuousGenState() {
   try {
     if (fs.existsSync(CONTINUOUS_GEN_STATE_FILE)) {
       const state = JSON.parse(fs.readFileSync(CONTINUOUS_GEN_STATE_FILE, 'utf8'));
-      console.log(`[continuous-gen] 🔄 Restoring ${Object.keys(state).length} continuous generation(s)...`);
+      journeyLogger.log(`[continuous-gen] 🔄 Restoring ${Object.keys(state).length} continuous generation(s)...`);
       
       for (const [companyName, config] of Object.entries(state)) {
-        console.log(`[continuous-gen] Restarting continuous generation for ${companyName}`);
+        journeyLogger.log(`[continuous-gen] Restarting continuous generation for ${companyName}`);
         startContinuousGeneration(config.journeyConfig, config.stepData, config.currentPayload, config.chained, config.thinkTimeMs);
       }
     }
@@ -54,7 +100,7 @@ function startContinuousGeneration(journeyConfig, stepData, currentPayload, chai
   
   // Stop existing continuous generation for this company
   if (activeContinuousJourneys.has(journeyKey)) {
-    console.log(`[continuous-gen] Stopping existing generation for ${companyName}`);
+    journeyLogger.log(`[continuous-gen] Stopping existing generation for ${companyName}`);
     const entry = activeContinuousJourneys.get(journeyKey);
     clearTimeout(entry.timeoutId);
   }
@@ -63,7 +109,7 @@ function startContinuousGeneration(journeyConfig, stepData, currentPayload, chai
   const minInterval = 3000; // 3 seconds = 20 per minute
   const maxInterval = 6000; // 6 seconds = 10 per minute
   
-  console.log(`[continuous-gen] 🔄 Starting continuous generation for ${companyName} (10-20 requests/min)`);
+  journeyLogger.log(`[continuous-gen] 🔄 Starting continuous generation for ${companyName} (10-20 requests/min)`);
   
   const generateRequest = async () => {
     try {
@@ -138,7 +184,7 @@ function startContinuousGeneration(journeyConfig, stepData, currentPayload, chai
         }
       }
       
-      console.log(`[continuous-gen] ✅ Generated journey ${journeyId} for ${companyName}`);
+      journeyLogger.log(`[continuous-gen] ✅ Generated journey ${journeyId} for ${companyName}`);
     } catch (error) {
       console.error(`[continuous-gen] ❌ Error generating journey for ${companyName}:`, error.message);
       console.error(`[continuous-gen] ❌ Stack:`, error.stack);
@@ -183,7 +229,7 @@ function stopContinuousGeneration(companyName) {
     clearTimeout(entry.timeoutId);
     activeContinuousJourneys.delete(journeyKey);
     saveContinuousGenState(); // Update persistent state
-    console.log(`[continuous-gen] 🛑 Stopped continuous generation for ${companyName}`);
+    journeyLogger.log(`[continuous-gen] 🛑 Stopped continuous generation for ${companyName}`);
     return true;
   }
   return false;
@@ -192,6 +238,7 @@ function stopContinuousGeneration(companyName) {
 // Helper to make service requests
 async function makeServiceRequest(port, serviceName, payload) {
   return new Promise((resolve, reject) => {
+    const startedAt = Date.now();
     const options = {
       hostname: 'localhost',
       port: port,
@@ -207,6 +254,7 @@ async function makeServiceRequest(port, serviceName, payload) {
       let data = '';
       res.on('data', (chunk) => { data += chunk; });
       res.on('end', () => {
+        recordServiceRequest(serviceName, Date.now() - startedAt, res.statusCode >= 400);
         if (res.statusCode >= 400) {
           console.error(`[continuous-gen] ❌ Service ${serviceName} on port ${port} returned ${res.statusCode}`);
           reject(new Error(`HTTP ${res.statusCode}: ${data}`));
@@ -221,11 +269,13 @@ async function makeServiceRequest(port, serviceName, payload) {
     });
     
     req.on('error', (err) => {
+      recordServiceRequest(serviceName, Date.now() - startedAt, true);
       console.error(`[continuous-gen] ❌ Request to ${serviceName} on port ${port} failed:`, err.message);
       reject(err);
     });
     
     req.on('timeout', () => {
+      recordServiceRequest(serviceName, Date.now() - startedAt, true);
       console.error(`[continuous-gen] ⏱️ Timeout calling ${serviceName} on port ${port}`);
       req.destroy();
       reject(new Error('Request timeout'));
@@ -258,6 +308,79 @@ function getContinuousGenerationStatus() {
 const DEFAULT_JOURNEY_STEPS = [
   'Discovery', 'Awareness', 'Consideration', 'Purchase', 'Retention', 'Advocacy'
 ];
+
+const TARGET_JOURNEY_STEP_COUNT = 6;
+
+function normalizeJourneyStepCount(stepData, companyContext = {}) {
+  const normalized = Array.isArray(stepData) ? [...stepData] : [];
+  if (normalized.length === 0) {
+    return DEFAULT_JOURNEY_STEPS.map((name) => ({ stepName: name, serviceName: null, description: '', category: '' }));
+  }
+
+  // Keep journey fan-out bounded and consistent for service creation and tracing.
+  if (normalized.length > TARGET_JOURNEY_STEP_COUNT) {
+    return normalized.slice(0, TARGET_JOURNEY_STEP_COUNT);
+  }
+
+  if (normalized.length < TARGET_JOURNEY_STEP_COUNT) {
+    // What each fallback name actually checks, in business terms — used so an auto-added
+    // step gets a real task instead of confessing "Auto-added step to maintain journey
+    // integrity" as its description, which is what the AI prompt used to be built from.
+    const fallbackTaskByName = {
+      Validation: 'business rule and compliance validation',
+      Fulfillment: 'order fulfillment and dispatch handling',
+      'Post-Processing': 'post-transaction reconciliation and cleanup',
+      'Data Persistence': 'durable storage and system-of-record update',
+      Confirmation: 'customer confirmation and notification',
+      'Follow-Up': 'post-journey follow-up and retention outreach',
+    };
+    const companyName = companyContext.companyName || 'the customer';
+    const journeyType = companyContext.journeyType || companyContext.industryType || 'business';
+    const isAgentic = companyContext.executionEngine === 'agentic';
+
+    const fallbackNames = ['Validation', 'Fulfillment', 'Post-Processing', 'Data Persistence', 'Confirmation', 'Follow-Up'];
+    const existingNames = new Set(normalized.map((s) => String(s?.stepName || '').toLowerCase()));
+    let fallbackIndex = 0;
+
+    while (normalized.length < TARGET_JOURNEY_STEP_COUNT) {
+      let nextName = fallbackNames[fallbackIndex] || `Step${normalized.length + 1}`;
+      fallbackIndex += 1;
+
+      if (existingNames.has(nextName.toLowerCase())) {
+        nextName = `${nextName} ${normalized.length + 1}`;
+      }
+
+      existingNames.add(nextName.toLowerCase());
+      const baseTask = fallbackTaskByName[fallbackNames[fallbackIndex - 1]] || 'a supporting business check';
+      let serviceName = getServiceNameFromStep(nextName);
+      if (isAgentic && !serviceName.endsWith('_AgenticAI')) serviceName = `${serviceName}_AgenticAI`;
+
+      normalized.push({
+        stepName: nextName,
+        serviceName,
+        description: `Perform ${baseTask} for ${companyName}'s ${journeyType} journey.`,
+        category: companyContext.industryType || 'business-process',
+        autoGenerated: true,
+        ...(isAgentic ? {
+          aiPromptVariants: [
+            {
+              style: 'decision-focused',
+              promptTemplate: `You are {serviceName}, an autonomous agentic AI service deciding the outcome of ${baseTask} for {customerId} in {companyName}'s {journeyType} journey.`,
+              genericResponseTemplate: 'Decision made for the {actionPhrase} check.',
+            },
+            {
+              style: 'risk-focused',
+              promptTemplate: `You are {serviceName}, reviewing ${baseTask} for {customerId} to catch any risk or compliance issue before {companyName}'s {journeyType} journey proceeds.`,
+              genericResponseTemplate: 'Risk review completed for the {actionPhrase} check.',
+            },
+          ],
+        } : {}),
+      });
+    }
+  }
+
+  return normalized;
+}
 
 // Helper to infer a domain if missing
   function inferDomain(obj) {
@@ -393,8 +516,7 @@ function generateErrorMessage(errorType, stepName) {
 }
 
 function computeCustomerError(customerName, stepName) {
-  // Check global feature flag (set by server.js)
-  const errorInjectionEnabled = global.featureFlags?.errorInjectionEnabled !== false;
+  const errorInjectionEnabled = runtimeConfig.featureFlags?.errorInjectionEnabled !== false;
   
   if (!errorInjectionEnabled) {
     // Feature flag disabled - no errors
@@ -426,6 +548,7 @@ function computeCustomerError(customerName, stepName) {
 function generateAdditionalFields(existingFields, companyName, customerIndex) {
   // Start with existing fields or empty object
   const fields = (existingFields && typeof existingFields === 'object') ? { ...existingFields } : {};
+  const preservedFields = (existingFields && typeof existingFields === 'object') ? { ...existingFields } : {};
   
   // Default arrays for fallback values
   const devices = ['mobile', 'desktop', 'tablet'];
@@ -438,41 +561,41 @@ function generateAdditionalFields(existingFields, companyName, customerIndex) {
   const productTypes = ['Electronics', 'Clothing', 'Home & Garden', 'Sports'];
 
   // Ensure core fields are present (use existing or generate defaults)
-  if (!fields.deviceType) fields.deviceType = devices[customerIndex % devices.length];
-  if (!fields.browser) fields.browser = browsers[customerIndex % browsers.length];
-  if (!fields.location) fields.location = locations[customerIndex % locations.length];
-  if (!fields.entryChannel) fields.entryChannel = channels[customerIndex % channels.length];
-  if (!fields.customerIntent) fields.customerIntent = intents[customerIndex % intents.length];
-  if (!fields.loyaltyStatus) fields.loyaltyStatus = loyaltyTypes[customerIndex % loyaltyTypes.length];
-  if (!fields.abandonmentRisk) fields.abandonmentRisk = customerIndex % 3 === 0 ? 'high' : customerIndex % 2 === 0 ? 'medium' : 'low';
-  if (!fields.conversionProbability) fields.conversionProbability = Math.round((0.6 + (customerIndex % 4) * 0.1) * 100) / 100;
-  if (!fields.sessionDuration) fields.sessionDuration = 300 + (customerIndex * 60);
-  if (!fields.pageViews) fields.pageViews = 3 + (customerIndex % 5);
+  if (fields.deviceType == null) fields.deviceType = devices[customerIndex % devices.length];
+  if (fields.browser == null) fields.browser = browsers[customerIndex % browsers.length];
+  if (fields.location == null) fields.location = locations[customerIndex % locations.length];
+  if (fields.entryChannel == null) fields.entryChannel = channels[customerIndex % channels.length];
+  if (fields.customerIntent == null) fields.customerIntent = intents[customerIndex % intents.length];
+  if (fields.loyaltyStatus == null) fields.loyaltyStatus = loyaltyTypes[customerIndex % loyaltyTypes.length];
+  if (fields.abandonmentRisk == null) fields.abandonmentRisk = customerIndex % 3 === 0 ? 'high' : customerIndex % 2 === 0 ? 'medium' : 'low';
+  if (fields.conversionProbability == null) fields.conversionProbability = Math.round((0.6 + (customerIndex % 4) * 0.1) * 100) / 100;
+  if (fields.sessionDuration == null) fields.sessionDuration = 300 + (customerIndex * 60);
+  if (fields.pageViews == null) fields.pageViews = 3 + (customerIndex % 5);
 
   // Ensure product fields are present (use existing arrays/values or generate defaults)
   // If arrays exist, preserve them; if single values exist, preserve them; otherwise generate arrays
-  if (!fields.Productname && !fields.ProductName) {
+  if (fields.Productname == null && fields.ProductName == null) {
     fields.Productname = [
       productNames[customerIndex % productNames.length],
       productNames[(customerIndex + 1) % productNames.length],
       productNames[(customerIndex + 2) % productNames.length]
     ];
   }
-  if (!fields.ProductId) {
+  if (fields.ProductId == null) {
     fields.ProductId = [
       `SKU${1000 + customerIndex}`,
       `SKU${1001 + customerIndex}`,
       `SKU${1002 + customerIndex}`
     ];
   }
-  if (!fields.ProductType) {
+  if (fields.ProductType == null) {
     fields.ProductType = [
       productTypes[customerIndex % productTypes.length],
       productTypes[(customerIndex + 1) % productTypes.length],
       productTypes[(customerIndex + 2) % productTypes.length]
     ];
   }
-  if (!fields.Price && !fields.ProductCost) {
+  if (fields.Price == null && fields.ProductCost == null) {
     fields.Price = [
       29.99 + (customerIndex * 5),
       39.99 + (customerIndex * 5),
@@ -481,67 +604,95 @@ function generateAdditionalFields(existingFields, companyName, customerIndex) {
   }
 
   // REVENUE AND FINANCIAL METRICS
-  if (!fields.transactionValue) fields.transactionValue = Math.round((50 + (customerIndex * 25) + Math.random() * 200) * 100) / 100;
-  if (!fields.orderTotal) fields.orderTotal = Math.round((75 + (customerIndex * 35) + Math.random() * 300) * 100) / 100;
-  if (!fields.averageOrderValue) fields.averageOrderValue = Math.round((85 + (customerIndex * 20)) * 100) / 100;
-  if (!fields.customerLifetimeValue) fields.customerLifetimeValue = Math.round((500 + (customerIndex * 150) + Math.random() * 1000) * 100) / 100;
-  if (!fields.revenuePerCustomer) fields.revenuePerCustomer = Math.round((200 + (customerIndex * 75)) * 100) / 100;
-  if (!fields.profitMargin) fields.profitMargin = Math.round((0.15 + (customerIndex % 4) * 0.05) * 100) / 100;
-  if (!fields.discountApplied) fields.discountApplied = customerIndex % 3 === 0 ? Math.round((5 + Math.random() * 15) * 100) / 100 : 0;
-  if (!fields.taxAmount) fields.taxAmount = Math.round((fields.orderTotal * 0.08) * 100) / 100;
-  if (!fields.shippingCost) fields.shippingCost = customerIndex % 2 === 0 ? Math.round((5 + Math.random() * 15) * 100) / 100 : 0;
+  if (fields.transactionValue == null) fields.transactionValue = Math.round((50 + (customerIndex * 25) + Math.random() * 200) * 100) / 100;
+  if (fields.orderTotal == null) fields.orderTotal = Math.round((75 + (customerIndex * 35) + Math.random() * 300) * 100) / 100;
+  if (fields.averageOrderValue == null) fields.averageOrderValue = Math.round((85 + (customerIndex * 20)) * 100) / 100;
+  if (fields.customerLifetimeValue == null) fields.customerLifetimeValue = Math.round((500 + (customerIndex * 150) + Math.random() * 1000) * 100) / 100;
+  if (fields.revenuePerCustomer == null) fields.revenuePerCustomer = Math.round((200 + (customerIndex * 75)) * 100) / 100;
+  if (fields.profitMargin == null) fields.profitMargin = Math.round((0.15 + (customerIndex % 4) * 0.05) * 100) / 100;
+  if (fields.discountApplied == null) fields.discountApplied = customerIndex % 3 === 0 ? Math.round((5 + Math.random() * 15) * 100) / 100 : 0;
+  if (fields.taxAmount == null) fields.taxAmount = Math.round((fields.orderTotal * 0.08) * 100) / 100;
+  if (fields.shippingCost == null) fields.shippingCost = customerIndex % 2 === 0 ? Math.round((5 + Math.random() * 15) * 100) / 100 : 0;
   
   // PRICING AND TIER INFORMATION
-  if (!fields.pricingTier) fields.pricingTier = ['Bronze', 'Silver', 'Gold', 'Platinum'][customerIndex % 4];
-  if (!fields.subscriptionLevel) fields.subscriptionLevel = ['Basic', 'Premium', 'Enterprise', 'Ultimate'][customerIndex % 4];
-  if (!fields.membershipStatus) fields.membershipStatus = ['Regular', 'VIP', 'Elite', 'Ambassador'][customerIndex % 4];
-  if (!fields.contractValue) fields.contractValue = Math.round((1000 + (customerIndex * 500) + Math.random() * 5000) * 100) / 100;
-  if (!fields.annualRevenue) fields.annualRevenue = Math.round((fields.customerLifetimeValue * 2.5) * 100) / 100;
+  if (fields.pricingTier == null) fields.pricingTier = ['Bronze', 'Silver', 'Gold', 'Platinum'][customerIndex % 4];
+  if (fields.subscriptionLevel == null) fields.subscriptionLevel = ['Basic', 'Premium', 'Enterprise', 'Ultimate'][customerIndex % 4];
+  if (fields.membershipStatus == null) fields.membershipStatus = ['Regular', 'VIP', 'Elite', 'Ambassador'][customerIndex % 4];
+  if (fields.contractValue == null) fields.contractValue = Math.round((1000 + (customerIndex * 500) + Math.random() * 5000) * 100) / 100;
+  if (fields.annualRevenue == null) fields.annualRevenue = Math.round((fields.customerLifetimeValue * 2.5) * 100) / 100;
   
   // BUSINESS INTELLIGENCE METRICS
-  if (!fields.acquisitionCost) fields.acquisitionCost = Math.round((25 + (customerIndex * 10) + Math.random() * 50) * 100) / 100;
-  if (!fields.retentionProbability) fields.retentionProbability = Math.round((0.7 + (customerIndex % 3) * 0.1) * 100) / 100;
-  if (!fields.churnRisk) fields.churnRisk = customerIndex % 4 === 0 ? 'high' : customerIndex % 3 === 0 ? 'medium' : 'low';
-  if (!fields.upsellPotential) fields.upsellPotential = Math.round((fields.customerLifetimeValue * 0.3) * 100) / 100;
-  if (!fields.crossSellOpportunity) fields.crossSellOpportunity = customerIndex % 2 === 0 ? 'high' : 'medium';
-  if (!fields.customerSegmentValue) fields.customerSegmentValue = ['High-Value', 'Mid-Value', 'Standard', 'Budget'][customerIndex % 4];
-  if (!fields.marketSegment) fields.marketSegment = ['Enterprise', 'SMB', 'Mid-Market', 'Startup'][customerIndex % 4];
+  if (fields.acquisitionCost == null) fields.acquisitionCost = Math.round((25 + (customerIndex * 10) + Math.random() * 50) * 100) / 100;
+  if (fields.retentionProbability == null) fields.retentionProbability = Math.round((0.7 + (customerIndex % 3) * 0.1) * 100) / 100;
+  if (fields.churnRisk == null) fields.churnRisk = customerIndex % 4 === 0 ? 'high' : customerIndex % 3 === 0 ? 'medium' : 'low';
+  if (fields.upsellPotential == null) fields.upsellPotential = Math.round((fields.customerLifetimeValue * 0.3) * 100) / 100;
+  if (fields.crossSellOpportunity == null) fields.crossSellOpportunity = customerIndex % 2 === 0 ? 'high' : 'medium';
+  if (fields.customerSegmentValue == null) fields.customerSegmentValue = ['High-Value', 'Mid-Value', 'Standard', 'Budget'][customerIndex % 4];
+  if (fields.marketSegment == null) fields.marketSegment = ['Enterprise', 'SMB', 'Mid-Market', 'Startup'][customerIndex % 4];
   
   // PERFORMANCE AND CONVERSION METRICS
-  if (!fields.conversionRate) fields.conversionRate = Math.round((0.05 + (customerIndex % 5) * 0.02) * 100) / 100;
-  if (!fields.engagementScore) fields.engagementScore = Math.round((60 + (customerIndex * 8) + Math.random() * 25) * 100) / 100;
-  if (!fields.satisfactionRating) fields.satisfactionRating = Math.round((3.5 + (customerIndex % 3) * 0.5) * 100) / 100;
-  if (!fields.netPromoterScore) fields.netPromoterScore = Math.round((40 + (customerIndex % 6) * 10) * 100) / 100;
-  if (!fields.purchaseFrequency) fields.purchaseFrequency = Math.round((2 + (customerIndex % 4) * 1.5) * 100) / 100;
-  if (!fields.timeToConversion) fields.timeToConversion = Math.round((5 + (customerIndex * 2) + Math.random() * 10) * 100) / 100;
+  if (fields.conversionRate == null) fields.conversionRate = Math.round((0.05 + (customerIndex % 5) * 0.02) * 100) / 100;
+  if (fields.engagementScore == null) fields.engagementScore = Math.round((60 + (customerIndex * 8) + Math.random() * 25) * 100) / 100;
+  if (fields.satisfactionRating == null) fields.satisfactionRating = Math.round((3.5 + (customerIndex % 3) * 0.5) * 100) / 100;
+  if (fields.netPromoterScore == null) fields.netPromoterScore = Math.round((40 + (customerIndex % 6) * 10) * 100) / 100;
+  if (fields.purchaseFrequency == null) fields.purchaseFrequency = Math.round((2 + (customerIndex % 4) * 1.5) * 100) / 100;
+  if (fields.timeToConversion == null) fields.timeToConversion = Math.round((5 + (customerIndex * 2) + Math.random() * 10) * 100) / 100;
   
   // COMPETITIVE AND MARKET POSITIONING
-  if (!fields.competitiveAdvantage) fields.competitiveAdvantage = ['Price', 'Quality', 'Service', 'Innovation'][customerIndex % 4];
-  if (!fields.marketShare) fields.marketShare = Math.round((0.05 + (customerIndex % 3) * 0.03) * 100) / 100;
-  if (!fields.brandLoyalty) fields.brandLoyalty = ['Low', 'Medium', 'High', 'Very High'][customerIndex % 4];
-  if (!fields.competitorComparison) fields.competitorComparison = ['Better', 'Similar', 'Superior', 'Leading'][customerIndex % 4];
+  if (fields.competitiveAdvantage == null) fields.competitiveAdvantage = ['Price', 'Quality', 'Service', 'Innovation'][customerIndex % 4];
+  if (fields.marketShare == null) fields.marketShare = Math.round((0.05 + (customerIndex % 3) * 0.03) * 100) / 100;
+  if (fields.brandLoyalty == null) fields.brandLoyalty = ['Low', 'Medium', 'High', 'Very High'][customerIndex % 4];
+  if (fields.competitorComparison == null) fields.competitorComparison = ['Better', 'Similar', 'Superior', 'Leading'][customerIndex % 4];
   
   // OPERATIONAL EFFICIENCY METRICS
-  if (!fields.processingTime) fields.processingTime = Math.round((10 + (customerIndex * 5) + Math.random() * 20) * 100) / 100;
-  if (!fields.operationalCost) fields.operationalCost = Math.round((fields.revenuePerCustomer * 0.4) * 100) / 100;
-  if (!fields.efficiencyRating) fields.efficiencyRating = Math.round((70 + (customerIndex % 4) * 7.5) * 100) / 100;
-  if (!fields.resourceUtilization) fields.resourceUtilization = Math.round((0.6 + (customerIndex % 3) * 0.15) * 100) / 100;
-  if (!fields.costPerAcquisition) fields.costPerAcquisition = Math.round((fields.acquisitionCost * 1.2) * 100) / 100;
+  if (fields.processingTime == null) fields.processingTime = Math.round((10 + (customerIndex * 5) + Math.random() * 20) * 100) / 100;
+  if (fields.operationalCost == null) fields.operationalCost = Math.round((fields.revenuePerCustomer * 0.4) * 100) / 100;
+  if (fields.efficiencyRating == null) fields.efficiencyRating = Math.round((70 + (customerIndex % 4) * 7.5) * 100) / 100;
+  if (fields.resourceUtilization == null) fields.resourceUtilization = Math.round((0.6 + (customerIndex % 3) * 0.15) * 100) / 100;
+  if (fields.costPerAcquisition == null) fields.costPerAcquisition = Math.round((fields.acquisitionCost * 1.2) * 100) / 100;
   
   // RISK AND COMPLIANCE METRICS
-  if (!fields.riskLevel) fields.riskLevel = ['Low', 'Medium', 'High', 'Critical'][customerIndex % 4];
-  if (!fields.complianceScore) fields.complianceScore = Math.round((85 + (customerIndex % 3) * 5) * 100) / 100;
-  if (!fields.fraudRisk) fields.fraudRisk = customerIndex % 5 === 0 ? 'high' : customerIndex % 3 === 0 ? 'medium' : 'low';
-  if (!fields.securityRating) fields.securityRating = ['A', 'B', 'C', 'A+'][customerIndex % 4];
+  if (fields.riskLevel == null) fields.riskLevel = ['Low', 'Medium', 'High', 'Critical'][customerIndex % 4];
+  if (fields.complianceScore == null) fields.complianceScore = Math.round((85 + (customerIndex % 3) * 5) * 100) / 100;
+  if (fields.fraudRisk == null) fields.fraudRisk = customerIndex % 5 === 0 ? 'high' : customerIndex % 3 === 0 ? 'medium' : 'low';
+  if (fields.securityRating == null) fields.securityRating = ['A', 'B', 'C', 'A+'][customerIndex % 4];
   
   // FORECASTING AND GROWTH METRICS
-  if (!fields.growthPotential) fields.growthPotential = Math.round((fields.customerLifetimeValue * 0.25) * 100) / 100;
-  if (!fields.futureValue) fields.futureValue = Math.round((fields.customerLifetimeValue * 1.5) * 100) / 100;
-  if (!fields.expansionOpportunity) fields.expansionOpportunity = ['Limited', 'Moderate', 'High', 'Exceptional'][customerIndex % 4];
-  if (!fields.marketTrend) fields.marketTrend = ['Declining', 'Stable', 'Growing', 'Expanding'][customerIndex % 4];
-  if (!fields.seasonalImpact) fields.seasonalImpact = Math.round((0.1 + (customerIndex % 3) * 0.05) * 100) / 100;
+  if (fields.growthPotential == null) fields.growthPotential = Math.round((fields.customerLifetimeValue * 0.25) * 100) / 100;
+  if (fields.futureValue == null) fields.futureValue = Math.round((fields.customerLifetimeValue * 1.5) * 100) / 100;
+  if (fields.expansionOpportunity == null) fields.expansionOpportunity = ['Limited', 'Moderate', 'High', 'Exceptional'][customerIndex % 4];
+  if (fields.marketTrend == null) fields.marketTrend = ['Declining', 'Stable', 'Growing', 'Expanding'][customerIndex % 4];
+  if (fields.seasonalImpact == null) fields.seasonalImpact = Math.round((0.1 + (customerIndex % 3) * 0.05) * 100) / 100;
+
+  for (const [key, value] of Object.entries(preservedFields)) {
+    if (value !== undefined && value !== null) {
+      fields[key] = value;
+    }
+  }
 
   return fields;
+}
+
+function applySemanticChaosMutation(payload, step) {
+  const directive = payload?.chaosDirective || step?.originalStep?.chaosDirective || step?.chaosDirective || null;
+  const faultType = String(directive?.faultType || directive?.type || step?.originalStep?.errorPlan || '').toLowerCase();
+  const targetField = String(directive?.targetField || step?.originalStep?.errorHint || '').toLowerCase();
+
+  const mutation = businessChaosCatalog.applyBusinessChaosMutation({
+    additionalFields: payload.additionalFields || {},
+    faultType,
+    targetField,
+    stepName: payload.stepName || step?.stepName || null,
+    impact: directive?.businessImpact || directive?.impact || null,
+  });
+
+  if (!mutation.matchedFaultType) {
+    return payload;
+  }
+
+  payload.additionalFields = mutation.additionalFields;
+
+  return payload;
 }
 
 // Generate realistic customerProfile if missing or empty
@@ -593,7 +744,7 @@ function generateTraceMetadata(existingMetadata, correlationId, customerIndex) {
 function generateDynamicServiceName(stepName, description = '', category = '', originalStep = {}) {
   const preferred = originalStep?.serviceName || stepName;
   const normalized = getServiceNameFromStep(preferred, { description, category });
-  console.log(`[journey-sim] Generated dynamic service name: ${stepName} -> ${normalized}`);
+  journeyLogger.log(`[journey-sim] Generated dynamic service name: ${stepName} -> ${normalized}`);
   return normalized;
 }
 
@@ -646,7 +797,7 @@ function recordResult(serviceName, success) {
     
     if (breaker.failureCount >= breaker.threshold) {
       breaker.state = 'OPEN';
-      console.log(`[journey-sim] Circuit breaker OPENED for ${serviceName} after ${breaker.failureCount} failures`);
+      journeyLogger.log(`[journey-sim] Circuit breaker OPENED for ${serviceName} after ${breaker.failureCount} failures`);
     }
   }
 }
@@ -656,7 +807,7 @@ async function callDynamicService(stepName, port, payload, incomingHeaders = {})
   // Check circuit breaker first
   if (!canMakeRequest(stepName)) {
     const breaker = circuitBreakerState.get(stepName);
-    console.log(`[journey-sim] Circuit breaker OPEN for ${stepName}, returning fallback response`);
+    journeyLogger.log(`[journey-sim] Circuit breaker OPEN for ${stepName}, returning fallback response`);
     
     return {
       status: 'failed',
@@ -695,7 +846,7 @@ async function callDynamicService(stepName, port, payload, incomingHeaders = {})
         const spanId = crypto.randomBytes(8).toString('hex');
         // flags 01 = sampled
         const traceparent = `00-${traceId}-${spanId}-01`;
-        console.log(`[journey-sim] Generated new traceparent: ${traceparent} (correlationId: ${correlationId})`);
+        journeyLogger.log(`[journey-sim] Generated new traceparent: ${traceparent} (correlationId: ${correlationId})`);
         return traceparent;
       } catch (e) {
         // Fallback using timestamp + correlation ID for deterministic but unique IDs
@@ -704,7 +855,7 @@ async function callDynamicService(stepName, port, payload, incomingHeaders = {})
         const traceId = (timestamp + corrHash).slice(0, 32);
         const spanId = Math.random().toString(16).slice(2, 18).padEnd(16, '0').slice(0, 16);
         const fallbackTraceparent = `00-${traceId}-${spanId}-01`;
-        console.log(`[journey-sim] Fallback traceparent generated: ${fallbackTraceparent}`);
+        journeyLogger.log(`[journey-sim] Fallback traceparent generated: ${fallbackTraceparent}`);
         return fallbackTraceparent;
       }
     }
@@ -739,7 +890,7 @@ async function callDynamicService(stepName, port, payload, incomingHeaders = {})
     if (payload.customerProfile?.userId) headers['x-customer-user-id'] = payload.customerProfile.userId;
     if (payload.customerProfile?.customerTier) headers['x-customer-tier'] = payload.customerProfile.customerTier;
 
-    console.log(`[journey-sim] Calling ${stepName} with trace headers: traceparent=${headers['traceparent']?.substring(0, 20)}...`);
+    journeyLogger.log(`[journey-sim] Calling ${stepName} with trace headers: traceparent=${headers['traceparent']?.substring(0, 20)}...`);
     
     const options = {
       hostname: '127.0.0.1',
@@ -797,7 +948,7 @@ async function callDynamicService(stepName, port, payload, incomingHeaders = {})
           const isSuccess = res.statusCode >= 200 && res.statusCode < 400;
           recordResult(stepName, isSuccess);
           
-          console.log(`[journey-sim] ${stepName} responded with status ${res.statusCode}, trace: ${headers['traceparent']?.substring(0, 20)}...`);
+          journeyLogger.log(`[journey-sim] ${stepName} responded with status ${res.statusCode}, trace: ${headers['traceparent']?.substring(0, 20)}...`);
           
           // Record trace validation data for debugging
           if (typeof global.recordTraceValidation === 'function') {
@@ -880,7 +1031,7 @@ async function callDynamicService(stepName, port, payload, incomingHeaders = {})
     });
     
     const payloadString = JSON.stringify(payload);
-    console.log(`[journey-sim] Sending to ${stepName}:`, payloadString);
+    journeyLogger.log(`[journey-sim] Sending to ${stepName}:`, payloadString);
     req.write(payloadString);
     req.end();
   });
@@ -888,17 +1039,121 @@ async function callDynamicService(stepName, port, payload, incomingHeaders = {})
 
 // Simulate journey
 router.post('/simulate-journey', async (req, res) => {
-  console.log('[journey-sim] Route handler called');
-  
-  // Restart auto-load watcher if it was stopped (e.g. by a stop-everything call)
+  journeyLogger.log('[journey-sim] Route handler called');
+
+  const requestJourney = req.body?.journey || req.body?.journeyData || req.body?.aiJourney;
+  if (requestJourney && typeof requestJourney === 'object') {
+    req.body.journey = {
+      ...requestJourney,
+      executionEngine: String(
+        requestJourney.executionEngine || req.body?.executionEngine || req.body?.journeyMode || 'manual'
+      ).toLowerCase(),
+    };
+    if (process.env.BIZOBS_DEFAULT_POOLED_EXECUTION === 'true' && !req.body.journey.executionBackend) {
+      req.body.journey.executionBackend = `${req.body.journey.executionEngine}-pool`;
+    }
+    if (process.env.BIZOBS_DEFAULT_POOLED_EXECUTION === 'true' && !['manual-pool', 'agentic-pool'].includes(req.body.journey.executionBackend)) {
+      return res.status(400).json({ success: false, error: 'This controller requires an explicit matching pooled execution backend' });
+    }
+  }
+
+  // A stop-all-and-clear may be actively tearing everything down while this request
+  // (e.g. one already in flight from the crash-recovery watchdog) is still executing.
+  // Respect that guard here too so we don't keep spawning/reviving services — and
+  // critically don't re-arm the watcher below — right through an intentional stop.
+  if (global.stoppingEverything) {
+    journeyLogger.log('[journey-sim] ⛔ Ignoring simulate-journey request — stoppingEverything is active');
+    return res.status(409).json({ success: false, error: 'Service stop in progress — try again shortly' });
+  }
+
+  if (['manual-pool', 'agentic-pool'].includes(req.body.journey?.executionBackend)) {
+    if (process.env.BIZOBS_ENABLE_WORKER_BACKEND !== 'true') {
+      return res.status(503).json({ success: false, error: 'Worker backend is not enabled for this controller' });
+    }
+    const agenticPool = req.body.journey.executionBackend === 'agentic-pool';
+    if (req.body.journey.executionEngine !== (agenticPool ? 'agentic' : 'manual')) {
+      return res.status(400).json({ success: false, error: 'Execution backend and engine do not match' });
+    }
+    try {
+      const fromLoad = req.headers['x-loadrunner-test'] === 'true' || req.body.loadRunnerTest === true;
+      if (shouldRegisterPooledJourney(req.body, req.headers)) {
+        if (!process.env.BIZOBS_SCHEDULER_URL) {
+          return res.status(503).json({ success: false, error: 'Durable journey registration requires the scheduler' });
+        }
+        const registration = await registerPooledJourney({ ...req.body.journey,
+          customerProfile: req.body.customerProfile || req.body.journey.customerProfile || {},
+          traceMetadata: req.body.traceMetadata || req.body.journey.traceMetadata || {},
+          additionalFields: req.body.additionalFields || req.body.journey.additionalFields || {},
+        }, { startUrl: `http://127.0.0.1:${process.env.PORT || 8080}/api/loadrunner-service/start`,
+          ratePerMinute: Number(agenticPool ? process.env.BIZOBS_AGENTIC_JOURNEY_RATE_PER_MINUTE || 1
+            : process.env.BIZOBS_UI_JOURNEY_RATE_PER_MINUTE || 10) });
+        return res.status(registration.statusCode).json(registration.body);
+      }
+      const tokenFile = agenticPool ? process.env.AGENTIC_WORKER_AUTH_TOKEN_FILE : process.env.MANUAL_WORKER_AUTH_TOKEN_FILE;
+      const token = tokenFile ? fs.readFileSync(tokenFile, 'utf8').trim()
+        : agenticPool ? process.env.AGENTIC_WORKER_AUTH_TOKEN : process.env.MANUAL_WORKER_AUTH_TOKEN;
+      const execute = agenticPool ? executeAgenticJourney : executeManualJourney;
+      const options = {
+        workerUrl: agenticPool ? process.env.AGENTIC_WORKER_URL : process.env.MANUAL_WORKER_URL,
+        authToken: token,
+        journeyId: req.body.journey.journeyId || req.body.journeyId,
+        correlationId: req.correlationId,
+        customerProfile: req.body.customerProfile || req.body.journey.customerProfile || {},
+        traceMetadata: req.body.traceMetadata || req.body.journey.traceMetadata || {},
+        additionalFields: req.body.additionalFields || req.body.journey.additionalFields || {},
+        incomingHeaders: req.headers,
+        timeoutMs: Number(agenticPool ? process.env.WORKER_AGENTIC_JOURNEY_TIMEOUT_MS || 300000 : process.env.WORKER_JOURNEY_TIMEOUT_MS || 120000),
+      };
+      let result;
+      if (process.env.BIZOBS_SCHEDULER_URL) {
+        const schedulerToken = process.env.SCHEDULER_AUTH_TOKEN_FILE
+          ? fs.readFileSync(process.env.SCHEDULER_AUTH_TOKEN_FILE, 'utf8').trim() : process.env.SCHEDULER_AUTH_TOKEN;
+        const response = await fetch(new URL('/v1/journeys/execute', process.env.BIZOBS_SCHEDULER_URL), {
+          method: 'POST', headers: { Authorization: `Bearer ${schedulerToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ journey: req.body.journey, journeyId: options.journeyId, correlationId: options.correlationId,
+            customerProfile: options.customerProfile, traceMetadata: options.traceMetadata, additionalFields: options.additionalFields,
+            traceHeaders: { traceparent: req.headers.traceparent, tracestate: req.headers.tracestate } }),
+          signal: AbortSignal.timeout(agenticPool ? 315000 : 135000),
+        });
+        result = await response.json();
+        if (!response.ok && !Object.prototype.hasOwnProperty.call(result, 'success')) throw new Error('Scheduler execution unavailable');
+      } else result = await execute(req.body.journey, options);
+      try {
+        captureFields(req.body.journey.companyName, req.body.journey.journeyType, result.additionalFields || options.additionalFields,
+          req.body.journey.steps.map(step => step.serviceName), req.body.journey.steps.map(step => step.stepName));
+      } catch (error) { console.warn('[pool] Field schema capture failed:', error.message); }
+      if (result.success && !fromLoad) {
+        const started = await fetch(`http://127.0.0.1:${process.env.PORT || 8080}/api/loadrunner-service/start`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ journey: { ...req.body.journey,
+            customerProfile: req.body.customerProfile || req.body.journey.customerProfile || {},
+            traceMetadata: req.body.traceMetadata || req.body.journey.traceMetadata || {},
+            additionalFields: req.body.additionalFields || req.body.journey.additionalFields || {} }, ratePerMinute: Number(agenticPool
+            ? process.env.BIZOBS_AGENTIC_JOURNEY_RATE_PER_MINUTE || 1 : process.env.BIZOBS_UI_JOURNEY_RATE_PER_MINUTE || 10) }),
+          signal: AbortSignal.timeout(10000),
+        });
+        result.continuousGeneration = { active: started.ok, ...await started.json() };
+      }
+      return res.status(result.success ? 200 : 422).json(result);
+    } catch (error) {
+      return res.status(502).json({ success: false, executionBackend: req.body.journey.executionBackend, error: error.message });
+    }
+  }
+
+  // Restart auto-load watcher if it was stopped (e.g. by a stop-everything call).
+  // Skip this for crash-recovery-triggered requests: those come FROM the watchdog
+  // itself, so re-arming it here would silently resurrect the watcher after an
+  // intentional stop raced with an in-flight recovery request, causing services to
+  // keep reappearing after every "stop all" call.
   // startAutoLoadWatcher is idempotent — does nothing if already running
-  if (typeof global.startAutoLoadWatcher === 'function') {
+  const isCrashRecoveryRequest = req.headers['x-crash-recovery'] === 'true';
+  if (!isCrashRecoveryRequest && process.env.BIZOBS_ENABLE_LEGACY_AUTO_LOAD === 'true' && String(process.env.BIZOBS_DISABLE_AUTO_LOAD || '').toLowerCase() !== 'true' && typeof global.startAutoLoadWatcher === 'function') {
     global.startAutoLoadWatcher();
   }
   
   // Auto-start continuous journey generator on first journey simulation
-  if (typeof global.startContinuousJourneyGenerator === 'function' && !global.continuousJourneyProcess) {
-    console.log('🚀 Auto-starting Continuous Journey Generator (first journey detected)');
+  if (process.env.BIZOBS_ENABLE_LEGACY_AUTO_LOAD === 'true' && String(process.env.BIZOBS_DISABLE_AUTO_LOAD || '').toLowerCase() !== 'true' && typeof global.startContinuousJourneyGenerator === 'function' && !global.continuousJourneyProcess) {
+    journeyLogger.log('🚀 Auto-starting Continuous Journey Generator (first journey detected)');
     setTimeout(() => {
       try {
         global.startContinuousJourneyGenerator();
@@ -930,28 +1185,28 @@ router.post('/simulate-journey', async (req, res) => {
       // Check multiple possible payload structures
       let stepsArray = null;
       
-      console.log('[journey-sim] Checking payload structure. req.body.journey:', !!req.body.journey);
-      console.log('[journey-sim] req.body.journey.steps:', !!req.body.journey?.steps);
-      console.log('[journey-sim] req.body.steps:', !!req.body.steps);
-      console.log('[journey-sim] req.body.aiJourney:', !!req.body.aiJourney);
-      console.log('[journey-sim] req.body.aiJourney.steps:', !!req.body.aiJourney?.steps);
+      journeyLogger.log('[journey-sim] Checking payload structure. req.body.journey:', !!req.body.journey);
+      journeyLogger.log('[journey-sim] req.body.journey.steps:', !!req.body.journey?.steps);
+      journeyLogger.log('[journey-sim] req.body.steps:', !!req.body.steps);
+      journeyLogger.log('[journey-sim] req.body.aiJourney:', !!req.body.aiJourney);
+      journeyLogger.log('[journey-sim] req.body.aiJourney.steps:', !!req.body.aiJourney?.steps);
       
       // Priority order: journey.steps, top-level steps, aiJourney.steps
       if (req.body.journey?.steps && Array.isArray(req.body.journey.steps)) {
         stepsArray = req.body.journey.steps;
-        console.log('[journey-sim] Using journey.steps structure');
+        journeyLogger.log('[journey-sim] Using journey.steps structure');
       } else if (req.body.steps && Array.isArray(req.body.steps)) {
         stepsArray = req.body.steps;
-        console.log('[journey-sim] Using top-level steps structure');
+        journeyLogger.log('[journey-sim] Using top-level steps structure');
       } else if (req.body.aiJourney?.steps && Array.isArray(req.body.aiJourney.steps)) {
         stepsArray = req.body.aiJourney.steps;
-        console.log('[journey-sim] Using aiJourney.steps structure');
+        journeyLogger.log('[journey-sim] Using aiJourney.steps structure');
       }
       
       if (stepsArray) {
-        console.log('[journey-sim] Raw stepsArray:', JSON.stringify(stepsArray, null, 2));
+        journeyLogger.log('[journey-sim] Raw stepsArray:', JSON.stringify(stepsArray, null, 2));
         stepData = stepsArray.map(step => {
-          console.log('[journey-sim] Processing step:', JSON.stringify(step, null, 2));
+          journeyLogger.log('[journey-sim] Processing step:', JSON.stringify(step, null, 2));
           // Extract step name from various AI response formats
           const stepName = step.stepName || step.name || step.step || step.title || 'UnknownStep';
           
@@ -964,8 +1219,14 @@ router.post('/simulate-journey', async (req, res) => {
             
             // Create intelligent service name based on available data
             serviceName = generateDynamicServiceName(stepName, description, category, step);
+            serviceName = getServiceNameFromStep(serviceName, { description, category });
           }
-          serviceName = getServiceNameFromStep(serviceName, { description: step.description || '', category: step.category || step.type || '' });
+          // NOTE: when the step JSON already supplies a serviceName (the normal case for
+          // Copilot-generated journeys), it is trusted as-is and NOT reprocessed here.
+          // Re-running an already-valid name (e.g. one ending in "_AgenticAI") through
+          // getServiceNameFromStep used to fail its "already a proper name" check and fall
+          // into the category-based rebuild branch, corrupting the name (e.g. appending a
+          // second category-derived suffix) and causing duplicate/mismatched service spawns.
           
           const extractedStep = {
             stepName,
@@ -979,10 +1240,10 @@ router.post('/simulate-journey', async (req, res) => {
             substeps: step.substeps,
             originalStep: step // Keep original for reference
           };
-          console.log('[journey-sim] Extracted step data:', JSON.stringify(extractedStep, null, 2));
+          journeyLogger.log('[journey-sim] Extracted step data:', JSON.stringify(extractedStep, null, 2));
           return extractedStep;
         });
-        console.log('[journey-sim] Extracted dynamic stepData:', stepData);
+        journeyLogger.log('[journey-sim] Extracted dynamic stepData:', stepData);
       } else {
         stepData = DEFAULT_JOURNEY_STEPS.map(name => ({ 
           stepName: name, 
@@ -990,7 +1251,7 @@ router.post('/simulate-journey', async (req, res) => {
           description: '',
           category: ''
         }));
-        console.log('[journey-sim] Using default steps');
+        journeyLogger.log('[journey-sim] Using default steps');
       }
     } catch (error) {
       console.error('[journey-sim] Error extracting step data:', error.message);
@@ -1000,10 +1261,16 @@ router.post('/simulate-journey', async (req, res) => {
     // Extract tracing headers once at the beginning for use throughout the journey
     const tracingHeaders = extractTracingHeaders(req);
     
-    // Ensure stepData is valid
-    if (!Array.isArray(stepData) || stepData.length === 0) {
-      stepData = DEFAULT_JOURNEY_STEPS.map(name => ({ stepName: name, serviceName: null }));
-      console.log('[journey-sim] Fallback to default steps due to invalid stepData');
+    // Ensure stepData is valid and consistently sized for journey orchestration.
+    const stepCountBeforeNormalization = Array.isArray(stepData) ? stepData.length : 0;
+    stepData = normalizeJourneyStepCount(stepData, {
+      industryType: req.body?.journey?.industryType || req.body?.industryType || 'general',
+      companyName: req.body?.journey?.companyName || req.body?.companyName,
+      journeyType: req.body?.journey?.journeyType,
+      executionEngine: req.body?.journey?.executionEngine || 'manual',
+    });
+    if (stepCountBeforeNormalization !== stepData.length) {
+      journeyLogger.log(`[journey-sim] Normalized step count: ${stepCountBeforeNormalization} -> ${stepData.length}`);
     }
     
     // Extract company context and all business analytics details
@@ -1025,7 +1292,7 @@ router.post('/simulate-journey', async (req, res) => {
     };
     
     // Debug logging for additionalFields extraction
-    console.log('[journey-sim] ADDITIONALFIELDS DEBUG:', {
+    journeyLogger.log('[journey-sim] ADDITIONALFIELDS DEBUG:', {
       'req.body.additionalFields': req.body.additionalFields,
       'req.body.journey?.additionalFields': req.body.journey?.additionalFields,
       'currentPayload.additionalFields (before simplify)': currentPayload.additionalFields
@@ -1062,10 +1329,10 @@ router.post('/simulate-journey', async (req, res) => {
     // Only enhance additionalFields if they are truly empty (preserve rich AI context)
     const hasRichContext = currentPayload.additionalFields && Object.keys(currentPayload.additionalFields).length > 10;
     if (!hasRichContext) {
-      console.log('[journey-sim] No rich context found, generating basic fields');
+      journeyLogger.log('[journey-sim] No rich context found, generating basic fields');
       currentPayload.additionalFields = generateAdditionalFields(currentPayload.additionalFields, currentPayload.companyName, 0);
     } else {
-      console.log('[journey-sim] Rich context detected, preserving AI-generated fields:', Object.keys(currentPayload.additionalFields).length);
+      journeyLogger.log('[journey-sim] Rich context detected, preserving AI-generated fields:', Object.keys(currentPayload.additionalFields).length);
     }
     
     // STEP 2: SIMPLIFICATION - Only convert arrays to single values (preserve single values)
@@ -1076,14 +1343,14 @@ router.post('/simulate-journey', async (req, res) => {
     }
     
     // Debug logging after enhancement and simplification
-    console.log('[journey-sim] AFTER ENHANCEMENT AND SIMPLIFICATION:', {
+    journeyLogger.log('[journey-sim] AFTER ENHANCEMENT AND SIMPLIFICATION:', {
       'currentPayload.additionalFields': currentPayload.additionalFields,
       'currentPayload.customerProfile': currentPayload.customerProfile,
       'currentPayload.traceMetadata': currentPayload.traceMetadata
     });
     
-    console.log(`[journey-sim] Simplified additionalFields:`, currentPayload.additionalFields);
-    console.log(`[journey-sim] Company: ${currentPayload.companyName}, Domain: ${currentPayload.domain}`);
+    journeyLogger.log(`[journey-sim] Simplified additionalFields:`, currentPayload.additionalFields);
+    journeyLogger.log(`[journey-sim] Company: ${currentPayload.companyName}, Domain: ${currentPayload.domain}`);
 
     // ── Duplicate journey detection (opt-in) ────────────────────────────────
     // Default behavior allows relaunching the same journey configuration.
@@ -1141,19 +1408,161 @@ router.post('/simulate-journey', async (req, res) => {
       createdByUserName: String(req.headers['x-user-name'] || req.body?.userName || '').trim(),
       journeyDetail: journeyDetail
     };
+
+    // ════════════════════════════════════════════════════════════════════════
+    // EXECUTION ENGINE ROUTING: AGENTIC vs MANUAL
+    // ════════════════════════════════════════════════════════════════════════
+    const executionEngine = req.body.journey?.executionEngine || 'manual';
+    journeyLogger.log(`[journey-sim] 🚀 Routing journey execution: ${executionEngine.toUpperCase()}`);
+
+    if (executionEngine === 'agentic') {
+      journeyLogger.log('[journey-sim] 🤖 Executing journey with JSON-defined agentic child services');
+
+      try {
+        const journeyDefinition = {
+          ...req.body.journey,
+          journeyId: currentPayload.journeyId,
+          journeyName: req.body.journey?.journeyName || req.body.journey?.journeyType || currentPayload.journeyType,
+        };
+
+        if (stepData.length === 0) {
+          throw new Error('Agentic journey has no steps to execute');
+        }
+
+        // Pre-start every step's service and build a port map BEFORE calling anything,
+        // so the first step can call the second directly, the second can call the third, etc.
+        // (mirrors the manual/Node servicePortMap pattern) instead of this orchestrator
+        // calling every step itself — that's what gave AI journeys a star topology
+        // (everything connects to bizobs) instead of a real A -> B -> C Smartscape chain.
+        //
+        // Spawned in parallel rather than one-at-a-time: each agentic (Python/LangGraph)
+        // service can take up to ~30s to cold-start and pass its readiness check, so
+        // sequentially awaiting N steps could take up to N * 30s — comfortably exceeding
+        // the client's request timeout even though every service eventually starts fine.
+        // Running them concurrently caps worst-case spawn time at ~30s (the slowest step)
+        // instead of the sum of all steps. Ports are allocated safely under concurrency
+        // (see PortManager.pendingAllocations), so this is safe for distinct step services.
+        const agenticServicePortMap = {};
+        const stepStartResults = await Promise.all(stepData.map(async (step) => {
+          const stepPort = await ensureServiceRunning(step.stepName, {
+            ...companyContext,
+            serviceName: step.serviceName,
+            stepName: step.stepName,
+            description: step.description,
+            category: step.category,
+            journeyName: journeyDefinition.journeyName,
+            runtime: 'python-langgraph',
+          });
+          return { step, stepPort };
+        }));
+        for (const { step, stepPort } of stepStartResults) {
+          if (!stepPort) {
+            throw new Error(`Agentic child service did not start for ${step.stepName}`);
+          }
+          agenticServicePortMap[step.stepName] = stepPort;
+          if (step.serviceName) agenticServicePortMap[step.serviceName] = stepPort;
+        }
+
+        const firstStep = stepData[0];
+        const firstPort = agenticServicePortMap[firstStep.serviceName] || agenticServicePortMap[firstStep.stepName];
+
+        const traceHeaders = { 'x-correlation-id': correlationId };
+        propagation.inject(context.active(), traceHeaders);
+        // Same path as manual/Node services ('/process') so OneAgent's HTTP business-event
+        // capture rule (path STARTS_WITH "/process") captures agentic traffic directly
+        // from the trace, matching manual journeys instead of needing a separate route.
+        const pythonResponse = await fetch(`http://127.0.0.1:${firstPort}/process`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...traceHeaders,
+          },
+          body: JSON.stringify({
+            journey: journeyDefinition,
+            step: firstStep.originalStep || firstStep,
+            traceMetadata: currentPayload.traceMetadata || {},
+            customerProfile: currentPayload.customerProfile || {},
+            additionalFields: currentPayload.additionalFields || {},
+            steps: stepData.map(s => s.originalStep || s),
+            stepIndex: 0,
+            servicePortMap: agenticServicePortMap,
+            previousResults: {},
+            correlationId,
+          })
+        });
+
+        if (!pythonResponse.ok) {
+          const bodyText = await pythonResponse.text();
+          throw new Error(`Agentic child service for ${firstStep.stepName} returned ${pythonResponse.status}: ${bodyText}`);
+        }
+
+        // Each step nests the next one under `.next` (mirrors manual journeys' response.next);
+        // flatten that chain back into a flat stepResults array for the existing API contract.
+        const stepResults = [];
+        let cursor = await pythonResponse.json();
+        while (cursor) {
+          const { next: nextResult, ...ownResult } = cursor;
+          stepResults.push(ownResult);
+          cursor = nextResult || null;
+        }
+
+        // Trigger bounded continuous agentic load (2 journeys per minute)
+        startAgenticJourneyLoad(
+          journeyDefinition,
+          currentPayload.customerProfile || {},
+          currentPayload.additionalFields || {},
+          { correlationId, ...(currentPayload.traceMetadata || {}) }
+        );
+
+        res.json({
+          success: true,
+          journey: {
+            journeyId,
+            customerId,
+            correlationId,
+            executionEngine: 'agentic',
+            journeyType: journeyDefinition.journeyType,
+            journeyName: journeyDefinition.journeyName,
+            status: 'completed',
+            stepResults,
+            stepsCompleted: stepResults.length,
+            stepsSuccessful: stepResults.filter(result => result.status === 'success').length,
+            stepsFailed: stepResults.filter(result => result.status === 'error').length,
+            additionalFields: generateAdditionalFields(currentPayload.additionalFields, currentPayload.companyName, 0),
+            customerProfile: generateCustomerProfile(currentPayload.customerProfile, currentPayload.companyName, 0),
+            traceMetadata: generateTraceMetadata(currentPayload.traceMetadata, correlationId, 0),
+          },
+          continuousGeneration: { active: true, reason: 'agentic_bounded_load_loop' }
+        });
+        return;
+      } catch (err) {
+        console.error(`[journey-sim] ❌ Agentic execution failed: ${err.message}`);
+        res.status(500).json({
+          success: false,
+          error: `Agentic journey execution failed: ${err.message}`,
+          executionEngine: 'agentic'
+        });
+        return;
+      }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // MANUAL PATH: Node.js child processes execute journey (existing logic)
+    // ──────────────────────────────────────────────────────────────────────────
+    journeyLogger.log(`[journey-sim] ⚙️  Executing journey with Node.js services (traditional, familiar)`);
     
     // Compute per-step error plans based on customer profile, with optional hints from the journey JSON
     // 🔧 ARCHITECTURAL IMPROVEMENT: Use error configuration from journey data (Step 3 processing)
     // instead of runtime decisions based on UI toggle state
     const errorPlannedSteps = stepData.map(s => {
-      console.log(`[journey-sim] Processing step: ${s.stepName}, hasError from journey data: ${s.originalStep?.hasError}, errorHint: ${s.originalStep?.errorHint || 'none'}, errorSimulationEnabled: ${errorSimulationEnabled}`);
+      journeyLogger.log(`[journey-sim] Processing step: ${s.stepName}, hasError from journey data: ${s.originalStep?.hasError}, errorHint: ${s.originalStep?.errorHint || 'none'}, errorSimulationEnabled: ${errorSimulationEnabled}`);
       
       // Use error configuration embedded in journey data by Step 3 processing
       const hasErrorFromJourneyData = s.originalStep?.hasError === true;
       const errorHintFromJourneyData = s.originalStep?.errorHint;
       
       if (hasErrorFromJourneyData) {
-        console.log(`[journey-sim] 🔴 Error configured for step: ${s.stepName} (from Step 3 journey processing)`);
+        journeyLogger.log(`[journey-sim] 🔴 Error configured for step: ${s.stepName} (from Step 3 journey processing)`);
         
         // Use journey data error configuration with customer-specific error profiles as fallback
         let plan = computeCustomerError(currentPayload.companyName, s.stepName);
@@ -1174,7 +1583,7 @@ router.post('/simulate-journey', async (req, res) => {
         // use computeCustomerError to probabilistically inject errors even without journey data hints
         let plan = computeCustomerError(currentPayload.companyName, s.stepName);
         if (plan.hasError) {
-          console.log(`[journey-sim] 🔴 Runtime error injected for step: ${s.stepName} (errorSimulationEnabled=true, type: ${plan.errorType}, status: ${plan.httpStatus})`);
+          journeyLogger.log(`[journey-sim] 🔴 Runtime error injected for step: ${s.stepName} (errorSimulationEnabled=true, type: ${plan.errorType}, status: ${plan.httpStatus})`);
           return { ...s, ...plan };
         }
         return { ...s, hasError: false };
@@ -1198,7 +1607,7 @@ router.post('/simulate-journey', async (req, res) => {
         for (const key of candidateKeys) {
           if (svcFlags[key] && svcFlags[key].errors_per_transaction > 0) {
             chaosFlags = svcFlags[key];
-            console.log(`[journey-sim] 🎯 Chaos flag match: step=${s.stepName} matched key=${key}`);
+            journeyLogger.log(`[journey-sim] 🎯 Chaos flag match: step=${s.stepName} matched key=${key}`);
             break;
           }
         }
@@ -1211,7 +1620,7 @@ router.post('/simulate-journey', async (req, res) => {
               const svcPart = key.split('-').slice(0, -1).join('-').toLowerCase().replace('service', '');
               if (svcPart.includes(stepLower) || stepLower.includes(svcPart)) {
                 chaosFlags = flags;
-                console.log(`[journey-sim] 🎯 Chaos flag fuzzy match: step=${s.stepName} matched key=${key}`);
+                journeyLogger.log(`[journey-sim] 🎯 Chaos flag fuzzy match: step=${s.stepName} matched key=${key}`);
                 break;
               }
             }
@@ -1223,7 +1632,7 @@ router.post('/simulate-journey', async (req, res) => {
         if (chaosRate > 0 && Math.random() < chaosRate) {
           const errorType = chaosFlags?.error_type || 'service_unavailable';
           const httpStatus = chaosFlags?.http_error_code || 500;
-          console.log(`[journey-sim] 🔴 Chaos active for step: ${s.stepName} (errors_per_transaction=${chaosRate}, type=${errorType}) — setting hasError=true in payload`);
+          journeyLogger.log(`[journey-sim] 🔴 Chaos active for step: ${s.stepName} (errors_per_transaction=${chaosRate}, type=${errorType}) — setting hasError=true in payload`);
           return {
             ...s,
             chaosManagedByService: true,
@@ -1236,13 +1645,13 @@ router.post('/simulate-journey', async (req, res) => {
           };
         }
         
-        console.log(`[journey-sim] ✅ Success configured for step: ${s.stepName} (from Step 3 journey processing${chaosRate > 0 ? `, chaos=${chaosRate} but passed this time` : ''})`);
+        journeyLogger.log(`[journey-sim] ✅ Success configured for step: ${s.stepName} (from Step 3 journey processing${chaosRate > 0 ? `, chaos=${chaosRate} but passed this time` : ''})`);
         return { ...s, hasError: false };
       }
     });
 
     // Multi-tenant: Services keep running, no cleanup on journey start
-    console.log(`[journey-sim] ✅ Services will continue running for ${companyContext.companyName} (multi-tenant mode)`);
+    journeyLogger.log(`[journey-sim] ✅ Services will continue running for ${companyContext.companyName} (multi-tenant mode)`);
 
     // Pre-start ALL services and build a port map so services can call each other directly
     // without needing to call back to the main server (eliminates noisy ensure-service spans
@@ -1265,11 +1674,69 @@ router.post('/simulate-journey', async (req, res) => {
         if (resolvedServiceName) servicePortMap[resolvedServiceName] = port;
       }
     }
-    console.log(`[journey-sim] 🗺️  Service port map:`, JSON.stringify(servicePortMap));
+    journeyLogger.log(`[journey-sim] 🗺️  Service port map:`, JSON.stringify(servicePortMap));
 
     await new Promise(resolve => setTimeout(resolve, 5000));  // Wait for services to fully start
 
     const journeyResults = [];
+    const normalizeJourneyStepResult = (result, stepName) => {
+      if (!result || typeof result !== 'object') return result;
+
+      const normalized = { ...result };
+      const additionalFields = (normalized.additionalFields && typeof normalized.additionalFields === 'object')
+        ? { ...normalized.additionalFields }
+        : {};
+      const semanticFault = (normalized.semanticFault && typeof normalized.semanticFault === 'object')
+        ? normalized.semanticFault
+        : null;
+      const semanticType = String(semanticFault?.type || additionalFields.semanticFaultType || '').trim();
+
+      if (!semanticType) {
+        return normalized;
+      }
+
+      const semanticStatus = Number(
+        normalized.httpStatus
+        || additionalFields.semanticFaultHttpStatus
+        || additionalFields.httpStatus
+        || 409
+      );
+      const semanticMessage = String(
+        additionalFields.errorMessage
+        || normalized.errorMessage
+        || normalized.error
+        || `Business fault detected during ${stepName}`
+      ).trim();
+      const semanticSeverity = semanticStatus >= 500 ? 'critical' : 'warning';
+
+      normalized.status = 'failed';
+      normalized.httpStatus = semanticStatus;
+      normalized.errorType = semanticType;
+      normalized.errorMessage = semanticMessage;
+      if (!normalized.error || String(normalized.error).includes('Service unavailable')) {
+        normalized.error = semanticMessage;
+      }
+      normalized.retryable = ![400, 404, 409, 422].includes(semanticStatus);
+      normalized.severity = semanticSeverity;
+      normalized.additionalFields = {
+        ...additionalFields,
+        errorType: semanticType,
+        errorMessage: semanticMessage,
+        httpStatus: semanticStatus,
+        errorSeverity: semanticSeverity,
+      };
+
+      if (!semanticFault) {
+        normalized.semanticFault = {
+          type: semanticType,
+          field: additionalFields.semanticFaultField || null,
+          value: additionalFields.semanticFaultValue ?? null,
+          businessImpact: additionalFields.semanticFaultBusinessImpact || null,
+        };
+      }
+
+      return normalized;
+    };
     
     if (chained) {
       const first = stepData[0];
@@ -1286,7 +1753,7 @@ router.post('/simulate-journey', async (req, res) => {
         throw new Error(`Service ${actualServiceName} could not start: no available ports (port exhaustion). Try stopping unused services first.`);
       }
       
-      console.log(`[journey-sim] [chained] Calling first service ${actualServiceName} on port ${firstPort}`);
+      journeyLogger.log(`[journey-sim] [chained] Calling first service ${actualServiceName} on port ${firstPort}`);
       
       // Create step-specific payload for chained execution - ONLY include current step data
       const firstStepInfo = errorPlannedSteps[0];
@@ -1332,6 +1799,7 @@ router.post('/simulate-journey', async (req, res) => {
         subSteps: firstStepInfo.originalStep?.subSteps || firstStepInfo.substeps || [],
         
         // Error configuration for first step
+        chaosManagedByService: firstStepInfo.chaosManagedByService === true,
         hasError: firstStepInfo.hasError,
         errorType: firstStepInfo.errorType,
         errorMessage: firstStepInfo.errorMessage,
@@ -1357,13 +1825,14 @@ router.post('/simulate-journey', async (req, res) => {
         provider: currentPayload.provider || 'unknown'
       };
       
-      console.log(`[journey-sim] [chained] Step-specific payload for first service:`, JSON.stringify(chainedPayload, null, 2));
+      journeyLogger.log(`[journey-sim] [chained] Step-specific payload for first service:`, JSON.stringify(chainedPayload, null, 2));
       
       const chainedResult = await callDynamicService(first.stepName, firstPort, chainedPayload, { 'x-correlation-id': correlationId, ...tracingHeaders });
       
       if (chainedResult) {
+        const normalizedChainedResult = normalizeJourneyStepResult(chainedResult, first.stepName);
         journeyResults.push({
-          ...chainedResult,
+          ...normalizedChainedResult,
           stepNumber: 1,
           serviceName: actualServiceName
         });
@@ -1433,6 +1902,7 @@ router.post('/simulate-journey', async (req, res) => {
             subSteps: stepInfo.originalStep?.subSteps || stepInfo.substeps || [],
             
             // Error configuration for current step only
+            chaosManagedByService: stepInfo.chaosManagedByService === true,
             hasError: stepInfo.hasError,
             errorType: stepInfo.errorType,
             errorMessage: stepInfo.errorMessage,
@@ -1459,17 +1929,18 @@ router.post('/simulate-journey', async (req, res) => {
           };
 
           const stepResult = await callDynamicService(stepName, servicePort, stepPayload, { 'x-correlation-id': correlationId, ...tracingHeaders });
+          const normalizedStepResult = normalizeJourneyStepResult(stepResult, stepName);
           
-          const isFailed = stepResult?.status === 'failed' || (stepResult?.httpStatus && stepResult.httpStatus >= 400);
+          const isFailed = normalizedStepResult?.status === 'failed' || (normalizedStepResult?.httpStatus && normalizedStepResult.httpStatus >= 400);
           journeyResults.push({
-            ...stepResult,
+            ...normalizedStepResult,
             stepNumber: i + 1,
             stepName,
             serviceName,
-            status: isFailed ? 'failed' : (stepResult?.status || 'completed')
+            status: isFailed ? 'failed' : (normalizedStepResult?.status || 'completed')
           });
           
-          console.log(`[journey-sim] ✅ Step ${i + 1}: ${serviceName}`);
+          journeyLogger.log(`[journey-sim] ✅ Step ${i + 1}: ${serviceName}`);
         } catch (error) {
           console.error(`[journey-sim] ❌ Step ${i + 1} failed: ${error.message}`);
           journeyResults.push({
@@ -1501,28 +1972,63 @@ router.post('/simulate-journey', async (req, res) => {
       provider: currentPayload.provider
     };
     
-    // Start continuous LoadRunner test ONLY if not already called from a LoadRunner
+    // Start the UI journey load only once per company/journey. Generated load
+    // requests carry x-loadrunner-test and are excluded to prevent recursion.
     // Check for LoadRunner headers to prevent infinite spawning loop
-    const isFromLoadRunner = req.headers['x-loadrunner-test'] === 'true' || 
+    const isFromLoadRunner = req.headers['x-loadrunner-test'] === 'true' ||
                              req.headers['x-lr-scenario'] || 
-                             req.body.loadRunnerTriggered === true;
+             req.headers['x-agentic-load'] === 'true' ||
+             req.headers['x-auto-load'] === 'true' ||
+             req.body.loadRunnerTriggered === true ||
+             req.body.loadRunnerTest === true;
     
     let continuousGeneration = { active: false, reason: 'called_from_loadrunner' };
-    
-    // NOTE: Auto-start of LoadRunner disabled to prevent infinite respawn loop.
-    // LoadRunner was auto-spawning on every journey sim, which generated more journeys,
-    // which spawned more LoadRunners. Use the UI or API to start LoadRunner explicitly.
+
     if (!isFromLoadRunner) {
-      console.log(`[journey-sim] ℹ️  LoadRunner auto-start disabled (use UI/API to start explicitly)`);
-      continuousGeneration = { active: false, reason: 'auto_start_disabled' };
+      const loadJourney = {
+        ...(req.body.journey || {}),
+        companyName: currentPayload.companyName,
+        domain: currentPayload.domain,
+        industryType: currentPayload.industryType,
+        journeyType: currentPayload.journeyType,
+        executionEngine,
+          steps: stepData.map(step => ({
+          ...(step.originalStep || {}),
+          stepName: step.stepName,
+          serviceName: step.serviceName,
+          description: step.description,
+          category: step.category,
+          estimatedDuration: step.estimatedDuration,
+          businessRationale: step.businessRationale,
+          substeps: step.substeps
+        }))
+      };
+      try {
+        const loadResponse = await fetch(`http://127.0.0.1:${process.env.PORT || 8080}/api/loadrunner-service/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-ui-autoload': 'true' },
+          body: JSON.stringify({
+            journey: loadJourney,
+            ratePerMinute: executionEngine === 'agentic'
+              ? Number(process.env.BIZOBS_AGENTIC_JOURNEY_RATE_PER_MINUTE || 1)
+              : Number(process.env.BIZOBS_UI_JOURNEY_RATE_PER_MINUTE || 10)
+          })
+        });
+        const loadResult = await loadResponse.json();
+        continuousGeneration = { active: loadResponse.ok, ...loadResult };
+        journeyLogger.log(`[journey-sim] UI LoadRunner ${loadResponse.ok ? 'started' : 'failed'}: ${JSON.stringify(loadResult)}`);
+      } catch (loadError) {
+        continuousGeneration = { active: false, reason: 'loadrunner_start_failed', error: loadError.message };
+        console.warn(`[journey-sim] UI LoadRunner start failed: ${loadError.message}`);
+      }
     } else {
-      console.log(`[journey-sim] ℹ️  Skipping LoadRunner auto-start (called from LoadRunner)`);
+      journeyLogger.log(`[journey-sim] ℹ️  Skipping LoadRunner auto-start (called from LoadRunner)`);
     }
     
     // Record transaction for volume-based chaos triggering
     try {
       recordTransaction(1);
-      console.log('[journey-sim] 📊 Transaction recorded for volume-based chaos triggering');
+      journeyLogger.log('[journey-sim] 📊 Transaction recorded for volume-based chaos triggering');
     } catch (recordErr) {
       console.error('[journey-sim] ⚠️  Failed to record transaction (non-fatal):', recordErr.message);
     }
@@ -1714,7 +2220,7 @@ function generateLapTelemetry(lap, totalLaps, pitStopLaps, tyreStrategy) {
 }
 
 router.post('/simulate-vcarb-race', async (req, res) => {
-  console.log('[vcarb-race] 🏁 Starting VCARB Dynatrace Linz lap-by-lap race simulation');
+  journeyLogger.log('[vcarb-race] 🏁 Starting VCARB Dynatrace Linz lap-by-lap race simulation');
 
   const raceId = `race_linz_${Date.now()}`;
   const totalLaps = 52;
@@ -1779,7 +2285,7 @@ router.post('/simulate-vcarb-race', async (req, res) => {
         };
         await callDynamicService(stepName, port, payload, {});
         preRaceResults.push({ stepName, status: 'completed' });
-        console.log(`[vcarb-race] ✅ Pre-race step complete: ${stepName}`);
+        journeyLogger.log(`[vcarb-race] ✅ Pre-race step complete: ${stepName}`);
       } catch (err) {
         preRaceResults.push({ stepName, status: 'failed', error: err.message });
         console.error(`[vcarb-race] ❌ Pre-race step failed: ${stepName}:`, err.message);
@@ -1807,7 +2313,7 @@ router.post('/simulate-vcarb-race', async (req, res) => {
         // Race complete — fire debrief
         clearInterval(raceInterval);
         raceState.status = 'finished';
-        console.log(`[vcarb-race] 🏁 RACE COMPLETE — ${totalLaps} laps finished`);
+        journeyLogger.log(`[vcarb-race] 🏁 RACE COMPLETE — ${totalLaps} laps finished`);
 
         try {
           const debriefPort = await ensureServiceRunning(debriefStepName, { ...companyContext, stepName: debriefStepName, serviceName: 'PostRaceAnalyticsService' });
@@ -1826,7 +2332,7 @@ router.post('/simulate-vcarb-race', async (req, res) => {
               additionalFields: { raceId, sessionType: 'Post-Race Debrief', circuitName: 'Dynatrace Linz', totalLaps, driverCar: 'Lawson #30', hasError: false },
               hasError: false,
             }, {});
-            console.log(`[vcarb-race] ✅ Post-race debrief fired`);
+            journeyLogger.log(`[vcarb-race] ✅ Post-race debrief fired`);
           }
         } catch (err) {
           console.error(`[vcarb-race] ❌ Debrief error:`, err.message);
@@ -1839,7 +2345,7 @@ router.post('/simulate-vcarb-race', async (req, res) => {
       const lapData = generateLapTelemetry(currentLap, totalLaps, pitStopLaps, tyreStrategy);
       const isPitLap = pitStopLaps.includes(currentLap);
 
-      console.log(`[vcarb-race] 🏎️ Lap ${currentLap}/${totalLaps} | ${lapData.lapTimeSec}s | ${lapData.tyreCompound} | Fuel: ${lapData.fuelRemainingKg}kg${isPitLap ? ' | 🔧 PIT STOP' : ''}`);
+      journeyLogger.log(`[vcarb-race] 🏎️ Lap ${currentLap}/${totalLaps} | ${lapData.lapTimeSec}s | ${lapData.tyreCompound} | Fuel: ${lapData.fuelRemainingKg}kg${isPitLap ? ' | 🔧 PIT STOP' : ''}`);
 
       try {
         // Fire race lap bizevent
@@ -1890,7 +2396,7 @@ router.post('/simulate-vcarb-race', async (req, res) => {
               },
               hasError: false,
             }, {});
-            console.log(`[vcarb-race] 🔧 Pit stop event sent — ${lapData.pitStopTimeSec}s`);
+            journeyLogger.log(`[vcarb-race] 🔧 Pit stop event sent — ${lapData.pitStopTimeSec}s`);
           }
         }
       } catch (err) {
@@ -1900,7 +2406,7 @@ router.post('/simulate-vcarb-race', async (req, res) => {
 
     activeVcarbRaces.set(raceId, { interval: raceInterval, state: raceState });
 
-    console.log(`[vcarb-race] 🏁 Race ${raceId} started — ${totalLaps} laps at ${intervalMs / 1000}s/lap`);
+    journeyLogger.log(`[vcarb-race] 🏁 Race ${raceId} started — ${totalLaps} laps at ${intervalMs / 1000}s/lap`);
     res.json({
       success: true,
       raceId,
@@ -1936,13 +2442,13 @@ router.post('/stop-vcarb-race/:raceId', (req, res) => {
   clearInterval(race.interval);
   race.state.status = 'stopped';
   activeVcarbRaces.delete(req.params.raceId);
-  console.log(`[vcarb-race] 🛑 Race ${req.params.raceId} stopped at lap ${race.state.currentLap}`);
+  journeyLogger.log(`[vcarb-race] 🛑 Race ${req.params.raceId} stopped at lap ${race.state.currentLap}`);
   res.json({ success: true, status: 'stopped', stoppedAtLap: race.state.currentLap });
 });
 
 // Multiple customer journey simulation with detailed output
 router.post('/simulate-multiple-journeys', async (req, res) => {
-  console.log('[journey-sim] Multiple journeys simulation called');
+  journeyLogger.log('[journey-sim] Multiple journeys simulation called');
   try {
     const { 
       customers = 1,
@@ -2023,11 +2529,11 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
     }
     
     // Debug logging after processing
-    console.log('[journey-sim] MULTIPLE-JOURNEYS currentPayload.additionalFields:', currentPayload.additionalFields);
+    journeyLogger.log('[journey-sim] MULTIPLE-JOURNEYS currentPayload.additionalFields:', currentPayload.additionalFields);
     
     // Debug logging for payload structure
-    console.log('[journey-sim] Request body keys:', Object.keys(req.body));
-    console.log('[journey-sim] additionalFields location check:', {
+    journeyLogger.log('[journey-sim] Request body keys:', Object.keys(req.body));
+    journeyLogger.log('[journey-sim] additionalFields location check:', {
       'req.body.additionalFields': !!req.body.additionalFields,
       'journeyObj.additionalFields': !!journeyObj.additionalFields,
       'req.body.customerProfile': !!req.body.customerProfile,
@@ -2037,16 +2543,16 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
     });
     
     // Enhanced debugging - show actual values
-    console.log('[journey-sim] DEBUGGING - FULL REQUEST BODY:', JSON.stringify(req.body, null, 2));
-    console.log('[journey-sim] DEBUGGING - Full request body keys:', Object.keys(req.body));
-    console.log('[journey-sim] DEBUGGING - req.body.additionalFields:', JSON.stringify(req.body.additionalFields, null, 2));
-    console.log('[journey-sim] DEBUGGING - req.body.customerProfile:', JSON.stringify(req.body.customerProfile, null, 2));
-    console.log('[journey-sim] DEBUGGING - req.body.traceMetadata:', JSON.stringify(req.body.traceMetadata, null, 2));
-    console.log('[journey-sim] DEBUGGING - journeyObj:', JSON.stringify(journeyObj, null, 2));
-    console.log('[journey-sim] DEBUGGING - journeyObj keys:', Object.keys(journeyObj));
-    console.log('[journey-sim] DEBUGGING - journeyObj.additionalFields:', JSON.stringify(journeyObj.additionalFields, null, 2));
-    console.log('[journey-sim] DEBUGGING - journeyObj.customerProfile:', JSON.stringify(journeyObj.customerProfile, null, 2));
-    console.log('[journey-sim] DEBUGGING - journeyObj.traceMetadata:', JSON.stringify(journeyObj.traceMetadata, null, 2));
+    journeyLogger.log('[journey-sim] DEBUGGING - FULL REQUEST BODY:', JSON.stringify(req.body, null, 2));
+    journeyLogger.log('[journey-sim] DEBUGGING - Full request body keys:', Object.keys(req.body));
+    journeyLogger.log('[journey-sim] DEBUGGING - req.body.additionalFields:', JSON.stringify(req.body.additionalFields, null, 2));
+    journeyLogger.log('[journey-sim] DEBUGGING - req.body.customerProfile:', JSON.stringify(req.body.customerProfile, null, 2));
+    journeyLogger.log('[journey-sim] DEBUGGING - req.body.traceMetadata:', JSON.stringify(req.body.traceMetadata, null, 2));
+    journeyLogger.log('[journey-sim] DEBUGGING - journeyObj:', JSON.stringify(journeyObj, null, 2));
+    journeyLogger.log('[journey-sim] DEBUGGING - journeyObj keys:', Object.keys(journeyObj));
+    journeyLogger.log('[journey-sim] DEBUGGING - journeyObj.additionalFields:', JSON.stringify(journeyObj.additionalFields, null, 2));
+    journeyLogger.log('[journey-sim] DEBUGGING - journeyObj.customerProfile:', JSON.stringify(journeyObj.customerProfile, null, 2));
+    journeyLogger.log('[journey-sim] DEBUGGING - journeyObj.traceMetadata:', JSON.stringify(journeyObj.traceMetadata, null, 2));
     
     if (!journeyObj.steps || !Array.isArray(journeyObj.steps)) {
       return res.status(400).json({ 
@@ -2061,18 +2567,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
     let failureCount = 0;
     const maxFailuresBeforeSlowdown = 3;
 
-    console.log(`[journey-sim] Running ${customers} customer journeys sequentially for reliability`);
-
-    // Cleanup old services and ports before starting new journeys
-    try {
-      // Cleanup old services for THIS COMPANY only (multi-tenant: keep other companies' services running)
-      console.log(`[journey-sim] 🧹 Stopping services for company: ${companyContext.companyName}...`);
-      const stopped = await stopServicesForCompany(companyContext.companyName);
-      console.log(`[journey-sim] ✅ Stopped ${stopped} services for ${companyContext.companyName}`);
-      await new Promise(r => setTimeout(r, 1000)); // Wait for cleanup
-    } catch (cleanupErr) {
-      console.warn(`[journey-sim] Cleanup warning (non-fatal):`, cleanupErr.message);
-    }
+    journeyLogger.log(`[journey-sim] Running ${customers} customer journeys sequentially for reliability`);
 
     // Process customers sequentially (not in parallel) to prevent service overload
     for (let customerIndex = 0; customerIndex < customers; customerIndex++) {
@@ -2083,10 +2578,10 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
         const customerId = `customer_${uniqueId}`;
         const correlationId = crypto.randomUUID();
 
-        console.log(`[journey-sim] Starting journey for customer ${customerIndex + 1}/${customers}, correlationId: ${correlationId}`);
+        journeyLogger.log(`[journey-sim] Starting journey for customer ${customerIndex + 1}/${customers}, correlationId: ${correlationId}`);
 
         // Prepare step data with duration fields from Copilot response
-        const stepData = journeyObj.steps.map(step => {
+        let stepData = journeyObj.steps.map(step => {
           const stepName = step.stepName || step.name || step.step || step.title || 'UnknownStep';
           const description = step.description || step.action || step.summary || '';
           const category = step.category || step.type || step.phase || '';
@@ -2105,6 +2600,18 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
           };
         });
 
+        // Keep step fan-out consistent with single-journey simulation.
+        const stepCountBeforeNormalization = stepData.length;
+        stepData = normalizeJourneyStepCount(stepData, {
+          industryType: journeyObj.industryType || req.body.industryType || 'general',
+          companyName,
+          journeyType: journeyObj.journeyType,
+          executionEngine: journeyObj.executionEngine || 'manual',
+        });
+        if (stepCountBeforeNormalization !== stepData.length) {
+          journeyLogger.log(`[journey-sim] simulate-multiple-journeys normalized step count: ${stepCountBeforeNormalization} -> ${stepData.length}`);
+        }
+
         // Simulate the journey
         const customerJourney = {
           customerIndex: customerIndex + 1,
@@ -2119,7 +2626,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
         };
 
         // Ensure all services are running first before processing any steps
-        console.log(`[journey-sim] Customer ${customerIndex + 1}: Ensuring all services are ready...`);
+        journeyLogger.log(`[journey-sim] Customer ${customerIndex + 1}: Ensuring all services are ready...`);
         const companyName = journeyObj.companyName || journeyObj.company || 'DefaultCompany';
         const domain = journeyObj.domain || inferDomain(journeyObj) || 'default.com';
         const industryType = journeyObj.industryType || journeyObj.industry || 'general';
@@ -2141,7 +2648,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
 
         // Wait for all services to be fully ready with progressive delay for later customers
         const stabilizationDelay = Math.min(1000 + (customerIndex * 300), 5000);
-        console.log(`[journey-sim] Customer ${customerIndex + 1}: Waiting ${stabilizationDelay}ms for services to stabilize...`);
+        journeyLogger.log(`[journey-sim] Customer ${customerIndex + 1}: Waiting ${stabilizationDelay}ms for services to stabilize...`);
         await new Promise(resolve => setTimeout(resolve, stabilizationDelay));
 
         // Process each step in sequence using pre-allocated ports
@@ -2153,7 +2660,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
             const port = servicePorts.get(step.stepName);
             
             // Enhanced service readiness verification
-            console.log(`[journey-sim] Customer ${customerIndex + 1}: Verifying ${step.stepName} on port ${port}`);
+            journeyLogger.log(`[journey-sim] Customer ${customerIndex + 1}: Verifying ${step.stepName} on port ${port}`);
 
             let serviceReady = false;
             let verificationAttempts = 0;
@@ -2201,7 +2708,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
             
             if (!serviceReady) {
               // Create fallback response that still generates meaningful trace data
-              console.log(`[journey-sim] Service ${step.stepName} unavailable, creating fallback response`);
+              journeyLogger.log(`[journey-sim] Service ${step.stepName} unavailable, creating fallback response`);
               
               const stepResult = {
                 stepName: step.stepName,
@@ -2245,6 +2752,13 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
               businessRationale: step.businessRationale,
               category: step.category,
               substeps: step.substeps,
+              chaosDirective: step.originalStep?.chaosDirective || step.originalStep?.chaosEngineeringStep || step.originalStep?.errorPlan ? {
+                faultType: step.originalStep?.chaosDirective?.faultType || step.originalStep?.chaosDirective?.type || step.originalStep?.errorPlan || null,
+                targetService: step.originalStep?.chaosDirective?.targetService || step.serviceName || null,
+                impact: step.originalStep?.chaosDirective?.impact || step.originalStep?.chaosDirective?.businessImpact || null,
+                targetField: step.originalStep?.chaosDirective?.targetField || step.originalStep?.errorHint || null,
+                stepName: step.stepName,
+              } : null,
               estimatedDurationMs: step.estimatedDuration ? step.estimatedDuration * 60 * 1000 : null,
               subSteps: step.substeps || [],
               
@@ -2263,6 +2777,8 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
               provider: currentPayload.provider || 'unknown'
             };
 
+            applySemanticChaosMutation(payload, step);
+
             // Enhanced tracing headers
             const traceHeaders = {
               'traceparent': `00-${crypto.randomBytes(16).toString('hex')}-${crypto.randomBytes(8).toString('hex')}-01`,
@@ -2271,7 +2787,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
               'x-customer-total': String(customers)
             };
 
-            console.log(`[journey-sim] Customer ${customerIndex + 1}: Calling ${step.stepName} on port ${port}`);
+            journeyLogger.log(`[journey-sim] Customer ${customerIndex + 1}: Calling ${step.stepName} on port ${port}`);
             const response = await callDynamicService(step.stepName, port, payload, traceHeaders);
             const processingTime = Date.now() - stepStartTime;
 
@@ -2298,7 +2814,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
             customerJourney.steps.push(stepResult);
             customerJourney.totalTime += processingTime;
 
-            console.log(`[journey-sim] ${isSuccessful ? '✅' : '❌'} Step ${stepIndex + 1}: ${step.serviceName} (customer ${customerIndex + 1}) - ${stepResult.status}`);
+            journeyLogger.log(`[journey-sim] ${isSuccessful ? '✅' : '❌'} Step ${stepIndex + 1}: ${step.serviceName} (customer ${customerIndex + 1}) - ${stepResult.status}`);
 
             // Adaptive delay between steps
             if (stepIndex < stepData.length - 1) {
@@ -2324,7 +2840,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
             customerJourney.totalTime += processingTime;
             
             // Continue to next step even if this one failed
-            console.log(`[journey-sim] Continuing journey for customer ${customerIndex + 1} despite step failure`);
+            journeyLogger.log(`[journey-sim] Continuing journey for customer ${customerIndex + 1} despite step failure`);
           }
         }
         for (let stepIndex = 0; stepIndex < stepData.length; stepIndex++) {
@@ -2353,7 +2869,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
             }
             
             // Verify service is actually responding on the allocated port
-            console.log(`[journey-sim] Customer ${customerIndex + 1}: Calling ${step.stepName} on port ${port}`);
+            journeyLogger.log(`[journey-sim] Customer ${customerIndex + 1}: Calling ${step.stepName} on port ${port}`);
 
             // Build step-specific payload - ONLY current step data, no full steps array
             const payload = {
@@ -2379,6 +2895,13 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
               businessRationale: step.businessRationale,
               category: step.category,
               substeps: step.substeps,
+              chaosDirective: step.originalStep?.chaosDirective || step.originalStep?.chaosEngineeringStep || step.originalStep?.errorPlan ? {
+                faultType: step.originalStep?.chaosDirective?.faultType || step.originalStep?.chaosDirective?.type || step.originalStep?.errorPlan || null,
+                targetService: step.originalStep?.chaosDirective?.targetService || step.serviceName || null,
+                impact: step.originalStep?.chaosDirective?.impact || step.originalStep?.chaosDirective?.businessImpact || null,
+                targetField: step.originalStep?.chaosDirective?.targetField || step.originalStep?.errorHint || null,
+                stepName: step.stepName,
+              } : null,
               // Convert estimated duration from minutes to milliseconds for processing simulation
               estimatedDurationMs: step.estimatedDuration ? step.estimatedDuration * 60 * 1000 : null,
               subSteps: step.substeps || [], // Legacy field for backward compatibility
@@ -2395,17 +2918,17 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
             };
 
             // Enhanced debugging for payload values
-            console.log('[journey-sim] PAYLOAD DEBUGGING for step:', step.stepName);
-            console.log('[journey-sim] - journeyObj.additionalFields:', JSON.stringify(journeyObj.additionalFields, null, 2));
-            console.log('[journey-sim] - req.body.additionalFields:', JSON.stringify(req.body.additionalFields, null, 2));
-            console.log('[journey-sim] - Final payload.additionalFields:', JSON.stringify(payload.additionalFields, null, 2));
-            console.log('[journey-sim] - Final payload.customerProfile:', JSON.stringify(payload.customerProfile, null, 2));
-            console.log('[journey-sim] - Final payload.traceMetadata:', JSON.stringify(payload.traceMetadata, null, 2));
+            journeyLogger.log('[journey-sim] PAYLOAD DEBUGGING for step:', step.stepName);
+            journeyLogger.log('[journey-sim] - journeyObj.additionalFields:', JSON.stringify(journeyObj.additionalFields, null, 2));
+            journeyLogger.log('[journey-sim] - req.body.additionalFields:', JSON.stringify(req.body.additionalFields, null, 2));
+            journeyLogger.log('[journey-sim] - Final payload.additionalFields:', JSON.stringify(payload.additionalFields, null, 2));
+            journeyLogger.log('[journey-sim] - Final payload.customerProfile:', JSON.stringify(payload.customerProfile, null, 2));
+            journeyLogger.log('[journey-sim] - Final payload.traceMetadata:', JSON.stringify(payload.traceMetadata, null, 2));
 
             // Wait a bit longer for services to start, especially during heavy load
             if (customerIndex > 2) {
               const additionalDelay = Math.min(customerIndex * 200, 2000); // Max 2 second delay
-              console.log(`[journey-sim] Customer ${customerIndex + 1}: Adding ${additionalDelay}ms delay for service stability`);
+              journeyLogger.log(`[journey-sim] Customer ${customerIndex + 1}: Adding ${additionalDelay}ms delay for service stability`);
               await new Promise(resolve => setTimeout(resolve, additionalDelay));
             }
             
@@ -2417,7 +2940,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
             while (!serviceReady && retryCount < maxRetries) {
               try {
                 // Check if process is actually running first
-                console.log(`[journey-sim] Checking if service ${step.stepName} (PID from service-manager) is responding on port ${port}`);
+                journeyLogger.log(`[journey-sim] Checking if service ${step.stepName} (PID from service-manager) is responding on port ${port}`);
                 
                 // Simple connectivity test with longer timeout
                 const testResponse = await new Promise((resolve) => {
@@ -2433,24 +2956,24 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
                     res.on('end', () => resolve({ status: res.statusCode, body }));
                   });
                   testReq.on('error', (err) => {
-                    console.log(`[journey-sim] Health check error for ${step.stepName} on port ${port}:`, err.code);
+                    journeyLogger.log(`[journey-sim] Health check error for ${step.stepName} on port ${port}:`, err.code);
                     resolve({ status: 'error', error: err.code });
                   });
                   testReq.on('timeout', () => {
-                    console.log(`[journey-sim] Health check timeout for ${step.stepName} on port ${port}`);
+                    journeyLogger.log(`[journey-sim] Health check timeout for ${step.stepName} on port ${port}`);
                     resolve({ status: 'timeout' });
                   });
                   testReq.end();
                 });
                 
                 if (testResponse.status === 200) {
-                  console.log(`[journey-sim] Service ${step.stepName} is ready on port ${port}`);
+                  journeyLogger.log(`[journey-sim] Service ${step.stepName} is ready on port ${port}`);
                   serviceReady = true;
                 } else {
                   retryCount++;
                   if (retryCount < maxRetries) {
                     const delay = 1000 + (retryCount * 500); // Progressive delay
-                    console.log(`[journey-sim] Service ${step.stepName} not ready on port ${port} (${testResponse.status}), retrying in ${delay}ms (attempt ${retryCount}/${maxRetries})`);
+                    journeyLogger.log(`[journey-sim] Service ${step.stepName} not ready on port ${port} (${testResponse.status}), retrying in ${delay}ms (attempt ${retryCount}/${maxRetries})`);
                     await new Promise(resolve => setTimeout(resolve, delay));
                   }
                 }
@@ -2458,7 +2981,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
                 retryCount++;
                 if (retryCount < maxRetries) {
                   const delay = 1000 + (retryCount * 500);
-                  console.log(`[journey-sim] Service ${step.stepName} health check failed (${error.message}), retrying in ${delay}ms (attempt ${retryCount}/${maxRetries})`);
+                  journeyLogger.log(`[journey-sim] Service ${step.stepName} health check failed (${error.message}), retrying in ${delay}ms (attempt ${retryCount}/${maxRetries})`);
                   await new Promise(resolve => setTimeout(resolve, delay));
                 }
               }
@@ -2466,7 +2989,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
             
             if (!serviceReady) {
               // Instead of failing, create a fallback trace response
-              console.log(`[journey-sim] Service ${step.stepName} unavailable, creating fallback trace response for customer ${customerIndex + 1}`);
+              journeyLogger.log(`[journey-sim] Service ${step.stepName} unavailable, creating fallback trace response for customer ${customerIndex + 1}`);
               
               const fallbackResponse = {
                 status: 'completed',
@@ -2506,7 +3029,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
               customerJourney.steps.push(stepResult);
               customerJourney.totalTime += fallbackResponse.processingTime;
               
-              console.log(`[journey-sim] ✅ Fallback Step ${stepIndex + 1}: ${step.serviceName} (fallback trace created)`);
+              journeyLogger.log(`[journey-sim] ✅ Fallback Step ${stepIndex + 1}: ${step.serviceName} (fallback trace created)`);
               continue; // Skip the actual service call and move to next step
             }
 
@@ -2582,12 +3105,12 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
           // If we've had failures, slow down significantly
           if (failureCount >= maxFailuresBeforeSlowdown) {
             delay = Math.min(2000 + (failureCount * 500), 5000); // Up to 5 second delay
-            console.log(`[journey-sim] ⚠️ High failure count (${failureCount}), using extended delay of ${delay}ms`);
+            journeyLogger.log(`[journey-sim] ⚠️ High failure count (${failureCount}), using extended delay of ${delay}ms`);
           } else {
             delay = Math.min(delay, 1500); // Normal max delay
           }
           
-          console.log(`[journey-sim] Waiting ${delay}ms before starting customer ${customerIndex + 2}`);
+          journeyLogger.log(`[journey-sim] Waiting ${delay}ms before starting customer ${customerIndex + 2}`);
           await new Promise(resolve => setTimeout(resolve, delay));
         }
 
@@ -2683,7 +3206,7 @@ router.post('/simulate-multiple-journeys', async (req, res) => {
     // Record transactions for volume-based chaos triggering
     try {
       recordTransaction(totalSuccessful);
-      console.log(`[journey-sim] 📊 Recorded ${totalSuccessful} transaction(s) for volume-based chaos triggering`);
+      journeyLogger.log(`[journey-sim] 📊 Recorded ${totalSuccessful} transaction(s) for volume-based chaos triggering`);
     } catch (recordErr) {
       console.error('[journey-sim] ⚠️  Failed to record transactions (non-fatal):', recordErr.message);
     }
@@ -2802,6 +3325,17 @@ router.post('/simulate-batch-chained', async (req, res) => {
     const domain = journeyObj.domain || bodyDomain || inferDomain(journeyObj);
     const industryType = journeyObj.industryType || bodyIndustry || 'general';
 
+    const stepCountBeforeNormalization = stepData.length;
+    stepData = normalizeJourneyStepCount(stepData, {
+      industryType,
+      companyName,
+      journeyType: journeyObj.journeyType,
+      executionEngine: journeyObj.executionEngine || 'manual',
+    });
+    if (stepCountBeforeNormalization !== stepData.length) {
+      journeyLogger.log(`[journey-sim] simulate-batch-chained normalized step count: ${stepCountBeforeNormalization} -> ${stepData.length}`);
+    }
+
     // Compute per-step error plan
     const errorPlannedSteps = stepData.map(s => {
       const hint = s.originalStep?.errorHint || s.originalStep?.errorPlan;
@@ -2862,7 +3396,7 @@ router.post('/simulate-batch-chained', async (req, res) => {
     for (let i = 0; i < requestedCustomers; i++) {
       try {
         // Debug the payload construction
-        console.log('[journey-sim] MULTI-JOURNEY PAYLOAD CONSTRUCTION:', {
+        journeyLogger.log('[journey-sim] MULTI-JOURNEY PAYLOAD CONSTRUCTION:', {
           'req.body.additionalFields': JSON.stringify(req.body.additionalFields, null, 2),
           'req.body.customerProfile': JSON.stringify(req.body.customerProfile, null, 2),
           'req.body.traceMetadata': JSON.stringify(req.body.traceMetadata, null, 2),
@@ -2912,9 +3446,9 @@ router.post('/simulate-batch-chained', async (req, res) => {
           provider: journeyObj.provider || 'unknown'
         };
         
-        console.log('[journey-sim] FINAL PAYLOAD additionalFields:', JSON.stringify(payload.additionalFields, null, 2));
-        console.log('[journey-sim] FINAL PAYLOAD customerProfile:', JSON.stringify(payload.customerProfile, null, 2));
-        console.log('[journey-sim] FINAL PAYLOAD traceMetadata:', JSON.stringify(payload.traceMetadata, null, 2));
+        journeyLogger.log('[journey-sim] FINAL PAYLOAD additionalFields:', JSON.stringify(payload.additionalFields, null, 2));
+        journeyLogger.log('[journey-sim] FINAL PAYLOAD customerProfile:', JSON.stringify(payload.customerProfile, null, 2));
+        journeyLogger.log('[journey-sim] FINAL PAYLOAD traceMetadata:', JSON.stringify(payload.traceMetadata, null, 2));
         const r = await callDynamicService(first.stepName, firstPort, payload, { 'x-correlation-id': correlationId });
         const isFailed = r?.status === 'failed' || (r?.httpStatus && r.httpStatus >= 400);
         if (isFailed) failed++; else completed++;
@@ -2936,7 +3470,7 @@ router.post('/simulate-batch-chained', async (req, res) => {
         delay = 100 + (i * 50);
       }
       
-      console.log(`[journey-sim] Customer ${i + 1}/${requestedCustomers}: Using ${delay}ms delay before next customer`);
+      journeyLogger.log(`[journey-sim] Customer ${i + 1}/${requestedCustomers}: Using ${delay}ms delay before next customer`);
       await new Promise(r => setTimeout(r, delay));
     }
 
@@ -2965,7 +3499,7 @@ router.post('/simulate-batch-chained', async (req, res) => {
 
 // NEW ENDPOINT: Single-step journey simulation
 router.post('/simulate-single-step-journeys', async (req, res) => {
-  console.log('[journey-sim] Single-step journeys simulation called');
+  journeyLogger.log('[journey-sim] Single-step journeys simulation called');
   try {
     const { 
       customers = 1,
@@ -2987,7 +3521,7 @@ router.post('/simulate-single-step-journeys', async (req, res) => {
     // Use aiJourney or journey
     const journeyObj = aiJourney || journey || {};
     
-    console.log('[journey-sim] SINGLE-STEP MODE: Creating individual traces for each step');
+    journeyLogger.log('[journey-sim] SINGLE-STEP MODE: Creating individual traces for each step');
     
     if (!journeyObj.steps || !Array.isArray(journeyObj.steps)) {
       return res.status(400).json({ 
@@ -3016,7 +3550,7 @@ router.post('/simulate-single-step-journeys', async (req, res) => {
 
     // Process each step as an individual journey/trace
     for (const step of stepData) {
-      console.log(`[journey-sim] SINGLE-STEP: Processing step ${step.stepName} as individual trace`);
+      journeyLogger.log(`[journey-sim] SINGLE-STEP: Processing step ${step.stepName} as individual trace`);
       
       // Ensure service is running for this step
       const stepPort = await ensureServiceRunning(step.stepName, { 
@@ -3051,7 +3585,7 @@ router.post('/simulate-single-step-journeys', async (req, res) => {
             singleStepMode: true // Flag to indicate this is a single-step trace
           };
           
-          console.log(`[journey-sim] SINGLE-STEP: Calling ${step.stepName} with correlation ID: ${stepCorrelationId}`);
+          journeyLogger.log(`[journey-sim] SINGLE-STEP: Calling ${step.stepName} with correlation ID: ${stepCorrelationId}`);
           
           const r = await callDynamicService(step.stepName, stepPort, payload, { 
             'x-correlation-id': stepCorrelationId 
@@ -3179,7 +3713,7 @@ router.post('/admin/reset-circuit-breakers', (req, res) => {
     // Reset specific service
     if (circuitBreakerState.has(serviceName)) {
       circuitBreakerState.delete(serviceName);
-      console.log(`[journey-sim] Circuit breaker reset for ${serviceName}`);
+      journeyLogger.log(`[journey-sim] Circuit breaker reset for ${serviceName}`);
       res.json({ success: true, message: `Circuit breaker reset for ${serviceName}` });
     } else {
       res.json({ success: false, message: `No circuit breaker found for ${serviceName}` });
@@ -3188,7 +3722,7 @@ router.post('/admin/reset-circuit-breakers', (req, res) => {
     // Reset all
     const count = circuitBreakerState.size;
     circuitBreakerState.clear();
-    console.log(`[journey-sim] All circuit breakers reset (${count} services)`);
+    journeyLogger.log(`[journey-sim] All circuit breakers reset (${count} services)`);
     res.json({ success: true, message: `Reset ${count} circuit breaker(s)` });
   }
 });

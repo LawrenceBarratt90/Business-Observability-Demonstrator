@@ -1,41 +1,31 @@
-# Business Observability Demonstrator — v2.23.1
+# Business Observability Demonstrator
 
 ### Transform Customer Journeys Into Real-Time Business Intelligence
 
-> Model any customer journey. See the revenue impact when things break. Watch AI fix it in seconds — all inside Dynatrace.
+> Model a business journey, run simulated transactions, and see how step failures affect KPIs in Dynatrace.
 
 ---
 
-The observability market is undergoing a seismic shift. Cloud adoption, architectural complexity, and AI-driven automation are rewriting how organisations deliver and operate digital experiences. Every vendor promises "AI-led causality," yet only a few deliver anything meaningful — and none match the depth, precision, and proven outcomes of Dynatrace.
-
-For customers, seeing this difference early in the conversation is transformative. When we link technical signals directly to business value — revenue, conversion, customer satisfaction, operational efficiency — we unlock a level of clarity that resonates from engineering teams to the executive suite.
-
-At the peak of that capability sit **Dynatrace Business Dashboards**, which turn observability into real-time business intelligence. But creating a tailored, high-impact example for a customer usually requires time, context, and domain knowledge.
-
-**That's why we created the Business Observability Demonstrator.**
+Use the app to explain business observability with a process your audience recognises: checkout, loan approval, claims, patient care, or another journey. It produces real traces and business events from simulated activity, so you can explore the results in Dynatrace without connecting real customer systems.
 
 ---
 
 ## What Is the Business Observability Demonstrator?
 
-The Business Observability Demonstrator is a rapid value experience that takes any critical customer journey or business process — whether a checkout flow, a claims lifecycle, a manufacturing line, or a patient-care pathway — and brings it to life inside Dynatrace as a **live, simulated business dashboard**.
+The app turns a journey definition into ordered step executions, correlated telemetry, and business dashboards. Start from a template or describe a customer-specific process, then review the generated definition before running it. Use your own customer research to choose relevant steps and KPIs.
 
-Using a blend of customer-facing research (public web content, annual reports, strategy decks), internal insights, and AI-assisted discovery, the Demonstrator identifies an organisation's top business priorities, KPIs, and strategic programs. This gives us a clear understanding of what matters most at the executive level.
-
-From there, we select a representative journey and transform it into a compelling, customer-specific business observability view, showing:
+A demo can show:
 
 - How the journey works end to end
 - Which KPIs define success
 - How technical performance and business outcomes connect
 - Where value is created — or lost — in real time
 
-The result is a powerful, context-rich dashboard that mirrors the customer's world and demonstrates how Dynatrace turns observability into meaningful, measurable business impact.
+Manual journeys use configured step logic; agentic journeys use a local model to make step decisions. Both run in shared worker pools and expose logical services for each step. AI-assisted journey generation is a separate feature: a generated journey can still run in manual mode.
 
-All we need to do is choose a journey (or describe one in plain language). The Demonstrator spins up real services, generates realistic traffic, and connects every failure to a revenue number. When something breaks, you don't see *"Service X is down"* — you see *"Patient triage is failing, 340 journeys blocked, $127K at risk."*
+Chaos and remediation controls support a recovery demonstration. Success depends on the configured fault, available integrations, and model response; remediation is not guaranteed. A valid model rejection remains a failed business outcome.
 
-Then an AI agent diagnoses and fixes it — automatically, in seconds.
-
-110+ ready-made templates across 55+ industry verticals — or describe any customer's journey in plain language and let AI generate a bespoke configuration instantly.
+Financial values and customer profiles are simulated. This is a demonstration and training tool, not a production transaction processor or proof of real customer revenue impact.
 
 **Pre-built industries:** Healthcare, Banking, Retail, Insurance, Telecom, Manufacturing, Automotive, Travel, Education, Energy, Government, Airlines, Logistics, Pharmaceuticals, Gaming, Media, Cybersecurity, Fashion, Food & Beverage, Real Estate, and many more.
 
@@ -48,14 +38,14 @@ Then an AI agent diagnoses and fixes it — automatically, in seconds.
 - **Shows value early.** Customers immediately see how Dynatrace aligns to their strategy — not just their infrastructure.
 - **Bridges business and engineering.** The dashboard surfaces shared metrics that resonate across roles.
 - **Tailored, not generic.** Every Demonstrator example is customised to real customer priorities.
-- **Fast and low effort.** With our AI-driven search scripts and proven playbooks, creating these dashboards requires minimal inputs while delivering maximum impact.
-- **Sets the stage for strategic partnership.** Customers see Dynatrace not as a tooling choice, but as a platform for operational excellence and business transformation.
+- **Reusable.** Start with a template, tailor the steps and KPIs, and reuse the journey for workshops or training.
+- **Inspectable.** Follow a transaction from its business event to its step trace and, for agentic execution, its model call.
 
 | Challenge | What the Demonstrator Does |
 |---|---|
-| **Proving Dynatrace value beyond IT** | Generates live journeys with real revenue numbers — executives see dollars at risk, not dashboards of metrics they don't understand |
+| **Explaining value beyond IT** | Links step failures to simulated conversion, completion rates, and financial impact |
 | **Engaging business stakeholders** | Models *their* actual customer journey, not a generic demo — a bank sees their loan origination flow, a hospital sees their patient intake |
-| **Creating proof points fast** | Spins up a full working environment in 30 minutes — real services, real business events, real AI detection and remediation |
+| **Prototyping a business dashboard** | Generates representative traces and events without connecting production systems |
 | **Scaling demos across teams** | 110+ ready-made templates plus AI-generated custom journeys — any SE or partner delivers the same polished story without building from scratch |
 | **Bridging the gap between POC and production** | Shows customers exactly what Dynatrace looks like with their data shape, accelerating onboarding and time to value |
 
@@ -65,12 +55,12 @@ Then an AI agent diagnoses and fixes it — automatically, in seconds.
 
 ### AI Agent Hub
 
-Four AI agents powered by Ollama (llama3.2) work together to create a fully autonomous chaos-and-remediation loop:
+The Agent Hub provides chaos, remediation, memory, and dashboard tools. Local AI features use Ollama (`llama3.2:1b`); check model and tenant connectivity before a demo.
 
 | Agent | Role |
 |-------|------|
 | **Nemesis** (Chaos) | Injects realistic failures into services — elevated error rates, latency, cache misses — using per-service feature flags |
-| **Fix-It** (Remediation) | Queries Dynatrace for active problems, diagnoses root cause via LLM function-calling, and auto-remediates by resetting feature flags |
+| **Fix-It** (Remediation) | Uses problem context and model-assisted diagnosis to attempt supported feature-flag remediation |
 | **Librarian** (Memory) | Records every chaos injection, revert, diagnosis, and fix into a persistent vector + history store. Provides context for future incidents and powers the Librarian Dashboard |
 | **Dashboard** (BI) | Generates and deploys DQL-powered Dynatrace Business Dashboards from natural language descriptions |
 
@@ -108,30 +98,32 @@ Ready-made partner demo assets included in the repo:
 
 ## Pre-Sales
 
-**The most compelling business observability demo in the market.** Model a prospect's real customer journey, show live revenue impact when things break, and demonstrate AI-powered self-healing — all in a single meeting. It turns a technical monitoring pitch into a business value conversation. The fact that it mirrors *their* journey, not a generic example, is what closes deals.
+Model a prospect's journey and demonstrate how a checkout error or application rejection affects simulated business KPIs. Use a targeted fault and recovery to connect technical observations to a business conversation.
 
 ## Post-Sales
 
-**Accelerate time to value after the contract is signed.** Use the Demonstrator to model the customer's actual journeys during onboarding, show them exactly what Dynatrace will look like with their data, and prove the platform catches and resolves issues before customers notice. It's a fast track from "we just bought Dynatrace" to "here's the ROI."
+Use representative journeys during onboarding to agree event fields, KPIs, and dashboard layouts. Validate those designs against real systems separately; simulated results do not establish production detection, remediation, or ROI.
 
 ## Demoability & Internal Training
 
-**Give every SE and partner the same powerful story.** No more building bespoke demos from scratch. Anyone can pick a template, launch a full environment in 30 minutes, and deliver a polished business observability walkthrough — with partner-ready slide decks and talk tracks included. It's also ideal for internal enablement — new team members can see the full Dynatrace platform story (services, business events, AI detection, remediation, dashboards) running end-to-end on day one.
+Use a repeatable template for SE and partner training. Have learners inspect a successful run, inject one targeted fault, explain its business impact, and verify recovery. For AI observability training, compare manual execution with an agentic journey's model calls and decisions.
 
 ---
 
 ## How Do I Get Started?
 
-The Demonstrator runs as an app inside your Dynatrace tenant. Setup takes about 30 minutes.
+The UI runs inside Dynatrace; the controller and workers run on your Linux host. Installation time depends on model downloads, container builds, and tenant configuration.
 
 **You'll need:**
 - A Dynatrace SaaS tenant (Sprint or Live)
-- A server to run the Demonstrator (cloud VM or GitHub Codespace)
+- A Linux host with systemd, sudo access, Docker Compose 2.24.4+, Node.js 22.13+/npm, and the `llama3.2:1b` model files
+- Ingest and OAuth credentials entered locally during bootstrap
 
 **Then:**
-1. Clone the repo and run `./setup.sh` — it walks you through 6 guided prompts
-2. Open the app in Dynatrace — a guided Get Started checklist walks you through the rest
-3. Pick a journey and start your demo
+1. Follow the [README install steps](README.md): clone the Internal repository, run `./bizobs doctor`, then `./bizobs install`.
+2. Open the app in Dynatrace and test its connection to the host's private IP on port 8080.
+3. Choose a template, review its metadata/KPIs, and start a low-rate journey.
+4. Inspect fresh traces and business events, inject and revert a targeted fault, then stop the journey.
 
 For full setup instructions, see the [Technical Guide](TECHNICAL-GUIDE.md).
 
@@ -163,7 +155,7 @@ Each vertical includes 2 pre-built demo journeys tailored to that industry's bus
 ## FAQ
 
 **Is this real data?**
-Yes. These are real services generating real business events, traces, and metrics inside Dynatrace — the same data shape your production systems would produce.
+The telemetry is real, but the customers, transactions, and business values are simulated. Its schema is configurable and should be validated against your actual systems before reuse.
 
 **Can I tailor it to a specific customer?**
 Absolutely. Describe any customer's journey in plain language and the AI builds the full configuration. The demo mirrors *their* business, not a generic example.
@@ -172,7 +164,7 @@ Absolutely. Describe any customer's journey in plain language and the AI builds 
 Yes. It's built natively on Dynatrace SaaS (Grail, DPS, and Dynatrace Intelligence).
 
 **How long does setup take?**
-About 30 minutes the first time. After that, launching a new demo is one click.
+It varies with model downloads, image builds, and tenant permissions. The existing-host migration has been verified; a clean-machine end-to-end install remains unverified.
 
 **Can I use it for customer demos?**
 That's exactly what it's built for.
@@ -182,4 +174,4 @@ The partner event materials are designed to show the value of business observabi
 
 ---
 
-*[Technical Guide](TECHNICAL-GUIDE.md) · [GitHub Repository](https://github.com/LawrenceBarratt90/Business-Observability-Demonstrator)*
+*[Quick Start](README.md) · [Technical Guide](TECHNICAL-GUIDE.md) · [Internal Repository](https://github.com/LawrenceBarratt90/Business-Observability-Demonstrator-Internal)*

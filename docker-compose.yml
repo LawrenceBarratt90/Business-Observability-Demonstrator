@@ -1,0 +1,61 @@
+version: '3.9'
+
+services:
+  bizobs-main:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bizobs-main-server
+    ports:
+      - "8080:8080"
+    env_file:
+      - ./.env
+    environment:
+      # Server config
+      PORT: 8080
+      NODE_ENV: production
+      NODE_OPTIONS: --max-old-space-size=768
+      CHILD_SERVICE_HEAP_MB: 128
+      
+      # Dynatrace host monitoring
+      DT_RELEASE_PRODUCT: BizObs-Demonstrator
+      DT_RELEASE_STAGE: production
+      DT_CLUSTER_ID: ace-box-host
+      DT_NODE_ID: ec2-bizobs-host
+      DT_SERVICE_NAME: BizObs-MainServer
+      DT_APPLICATION_NAME: BizObs-MainServer
+      DT_TAGS: "service=BizObs-MainServer app=bizobs-main environment=production"
+      DT_CUSTOM_PROP: "role=main-server type=api-gateway"
+      
+      # Feature flags
+      ENABLE_STARTUP_DEFAULT_SERVICES: "false"
+    volumes:
+      # Mount Docker socket so main server can spawn child containers
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Mount service state for persistence across restarts
+      - ./.service-state.json:/app/.service-state.json
+      # Mount Dynatrace credentials for MCP/API access
+      - ./.dt-credentials.json:/app/.dt-credentials.json
+      # Mount OneAgent metadata if available (for enhanced tracing)
+      - /var/lib/dynatrace/enrichment:/var/lib/dynatrace/enrichment:ro
+    networks:
+      - bizobs-network
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    cap_add:
+      # Allow OneAgent to inject into child processes
+      - SYS_PTRACE
+      - SYS_ADMIN
+
+networks:
+  bizobs-network:
+    driver: bridge
+    name: bizobs-network
+
+volumes:
+  service-state:
+    driver: local

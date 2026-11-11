@@ -5,20 +5,134 @@ import { fileURLToPath } from 'url';
 import http from 'http';
 import portManager from './port-manager.js';
 import { propagateMetadata } from '../middleware/dynatrace-metadata.js';
+import {
+  normalizeServiceIdentifier,
+  normalizeJourneyIdentifier,
+  buildInternalServiceName
+} from '../lib/normalizers.js';
+import {
+  getServiceStateFilePath,
+  loadServiceState,
+  persistServiceStateAtomic,
+} from '../lib/service-state.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const journeyLogger = process.env.BIZOBS_VERBOSE_JOURNEY_LOGS === 'true' ? console : { log() {} };
 
 // Track running child services and their context
 const childServices = {};
 const childServiceMeta = {};
 // Guards concurrent starts of the same internal service key.
 const serviceStartupPromises = {};
+// Serializes the entire check-existing/decide/spawn sequence per service key.
+// Without this, two near-simultaneous calls for the same key (e.g. LoadRunner
+// firing the next iteration while the previous instance is mid-restart) can
+// both observe "not running" before either registers a startup promise,
+// each spawning its own child process — leaving an untracked duplicate/orphan
+// once the two spawns' metadata overwrite each other.
+const serviceKeyLocks = {};
+
+function withServiceKeyLock(key, fn) {
+  const prior = serviceKeyLocks[key] || Promise.resolve();
+  const run = prior.then(fn, fn);
+  serviceKeyLocks[key] = run.catch(() => {});
+  return run;
+}
 
 // Dormant services: stopped services whose metadata is preserved for quick restart
 // Key = internalServiceName, Value = { ...meta, stoppedAt, previousPort }
 const dormantServices = {};
 const MAX_DORMANT_SERVICES = Math.max(20, parseInt(process.env.MAX_DORMANT_SERVICES || '250', 10));
+const idleDormantRaw = Number.parseInt(process.env.SERVICE_IDLE_DORMANT_MS || '0', 10);
+const SERVICE_IDLE_DORMANT_MS = Number.isFinite(idleDormantRaw) && idleDormantRaw > 0
+  ? Math.max(60000, idleDormantRaw)
+  : 0;
+const SERVICE_STATE_FILE = getServiceStateFilePath(path.join(__dirname, '..'));
+let persistStateTimer = null;
+let persistStateQueue = Promise.resolve();
+const idleStopInProgress = new Set();
+
+if (SERVICE_IDLE_DORMANT_MS > 0) {
+  console.log(`[service-manager] Idle dormancy enabled after ${Math.floor(SERVICE_IDLE_DORMANT_MS / 1000)}s of no traffic`);
+} else {
+  console.log('[service-manager] Idle dormancy disabled; services stay running until explicitly stopped');
+}
+
+function buildServiceStateSnapshot() {
+  const activeServices = {};
+  for (const [serviceName, meta] of Object.entries(childServiceMeta)) {
+    activeServices[serviceName] = {
+      ...meta,
+      pid: childServices[serviceName]?.pid || null,
+      running: Boolean(childServices[serviceName] && !childServices[serviceName].killed && childServices[serviceName].exitCode === null),
+    };
+  }
+
+  return {
+    activeServices,
+    dormantServices: { ...dormantServices },
+  };
+}
+
+function queuePersistServiceState() {
+  if (persistStateTimer) {
+    clearTimeout(persistStateTimer);
+  }
+
+  persistStateTimer = setTimeout(() => {
+    const snapshot = buildServiceStateSnapshot();
+    persistStateQueue = persistStateQueue
+      .then(() => persistServiceStateAtomic(SERVICE_STATE_FILE, snapshot))
+      .catch((error) => {
+        console.warn(`[service-state] Persist failed: ${error.message}`);
+      });
+  }, 50);
+}
+
+// Companies that were active when the server last stopped — used for startup restoration.
+const startupRestoreList = [];
+
+function restoreServiceStateFromDisk() {
+  const restored = loadServiceState(SERVICE_STATE_FILE);
+  const restoredDormant = restored.dormantServices || {};
+  const restoredActive = restored.activeServices || {};
+
+  for (const [serviceName, meta] of Object.entries(restoredDormant)) {
+    dormantServices[serviceName] = meta;
+  }
+
+  // Capture unique company/journey entries for startup restoration.
+  const seen = new Set();
+  for (const meta of Object.values(restoredActive)) {
+    const key = `${meta.companyName}::${meta.journeyType}`;
+    if (meta.companyName && meta.journeyType && !seen.has(key)) {
+      seen.add(key);
+      startupRestoreList.push({
+        companyName: meta.companyName,
+        journeyType: meta.journeyType,
+        domain: meta.domain || '',
+        industryType: meta.industryType || '',
+      });
+    }
+  }
+
+  // Previously-active services are NOT moved to dormant.
+  // Startup restoration re-launches them; only the user can make services dormant.
+
+  const restoredCount = Object.keys(restoredDormant).length + Object.keys(restoredActive).length;
+  if (restoredCount > 0) {
+    pruneDormantServices();
+    console.log(`[service-state] Restored ${restoredCount} service record(s) from .service-state.json`);
+    if (startupRestoreList.length > 0) {
+      console.log(`[service-state] ${startupRestoreList.length} company/journey(s) queued for startup restoration: ${startupRestoreList.map(e => e.companyName).join(', ')}`);
+    }
+  }
+}
+
+export function getStartupRestoreList() {
+  return [...startupRestoreList];
+}
 
 function pruneDormantServices() {
   const entries = Object.entries(dormantServices);
@@ -42,26 +156,15 @@ function moveServiceToDormant(serviceName, meta) {
     stoppedAt: new Date().toISOString()
   };
   pruneDormantServices();
+  queuePersistServiceState();
 }
+
+restoreServiceStateFromDisk();
 
 // Per-company stop flag — prevents ensureServiceRunning from recreating services
 // during a company-level stop operation (cleared after 30s)
 const stoppedCompanies = new Set();
 
-function normalizeServiceIdentifier(name) {
-  return String(name || '')
-    .replace(/[^a-zA-Z0-9]/g, '')
-    .toLowerCase();
-}
-
-function normalizeJourneyIdentifier(journeyType) {
-  const normalized = normalizeServiceIdentifier(journeyType);
-  return normalized || 'unknownjourney';
-}
-
-function buildInternalServiceName(baseServiceName, companyName, journeyType) {
-  return `${normalizeServiceIdentifier(baseServiceName)}-${normalizeServiceIdentifier(companyName)}-${normalizeJourneyIdentifier(journeyType)}`;
-}
 
 /**
  * Block service creation for a specific company (temporary, auto-clears after 30s)
@@ -125,15 +228,16 @@ export function cleanupOrphanedServiceProcesses() {
         continue;
       }
       
-      // Match service processes: node processes running .dynamic-runners wrappers
-      // or processes with Service-style names (e.g. "BasketCreationService")
+      // Match only this application's Node/Python journey workers.
       const isServiceProcess = (
         args.includes('.dynamic-runners') ||
         args.includes('dynamic-step-service.js') || args.includes('dynamic-step-service.cjs') ||
         args.includes('service-runner.js') || args.includes('service-runner.cjs') ||
         args.includes('runtime/dynamic-step-service') ||
+        args.includes('uvicorn langgraph_step_service:app') ||
         /^(node\s+.*)?[A-Z][a-zA-Z]+Service\s*$/.test(args.trim()) ||
-        /^[A-Z][a-zA-Z]+Service$/.test(args.trim())
+        /^[A-Z][a-zA-Z]+Service$/.test(args.trim()) ||
+        /^[a-z][a-z0-9]*service(?:-[a-z0-9]+)+(?:\s|$)/.test(args.trim())
       );
       
       if (isServiceProcess && ppid !== myPid) {
@@ -172,7 +276,7 @@ export function cleanupOrphanedServiceProcesses() {
 }
 
 // Check if a service port is ready to accept connections
-export async function isServiceReady(port, timeout = 5000) {
+export async function isServiceReady(port, timeout = 5000, expectedExecutionEngine = null) {
   return new Promise((resolve) => {
     const start = Date.now();
     
@@ -184,7 +288,29 @@ export async function isServiceReady(port, timeout = 5000) {
         method: 'GET',
         timeout: 1000
       }, (res) => {
-        resolve(true);
+        if (!expectedExecutionEngine) {
+          resolve(res.statusCode >= 200 && res.statusCode < 300);
+          res.resume();
+          return;
+        }
+
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => { body += chunk; });
+        res.on('end', () => {
+          try {
+            const payload = JSON.parse(body);
+            if (res.statusCode >= 200 && res.statusCode < 300 && payload.executionEngine === expectedExecutionEngine) {
+              resolve(true);
+              return;
+            }
+          } catch {}
+          if (Date.now() - start < timeout) {
+            setTimeout(checkPort, 200);
+          } else {
+            resolve(false);
+          }
+        });
       });
       
       req.on('error', () => {
@@ -214,6 +340,17 @@ export async function isServiceReady(port, timeout = 5000) {
 // Convert step name to service format with enhanced dynamic generation
 export function getServiceNameFromStep(stepName, context = {}) {
   if (!stepName) return null;
+
+  // An "_AgenticAI" suffix marks an already-finalized agentic service name. Strip it before
+  // any of the cleanup/rebuild logic below (which doesn't know about this suffix and would
+  // otherwise treat the name as "not already a proper service name", fall into the
+  // category-based rebuild branch, and corrupt it — e.g. appending a second category suffix
+  // or dropping the literal underscore), then re-append it untouched at the end.
+  const agenticSuffixMatch = /_AgenticAI$/i.test(String(stepName));
+  if (agenticSuffixMatch) {
+    const withoutSuffix = String(stepName).replace(/_AgenticAI$/i, '');
+    return `${getServiceNameFromStep(withoutSuffix, context)}_AgenticAI`;
+  }
 
   const normalizedInput = normalizeServiceIdentifier(stepName);
   const canonicalServiceMap = {
@@ -329,29 +466,23 @@ export async function getServicePort(stepName, companyName = null, journeyType =
   }
 }
 
-// Cleanup dead services using port manager
+// Cleanup dead service process references (never deletes metadata — auto-load uses it to restart).
 function cleanupDeadServices() {
   const deadServices = [];
-  
+
   for (const [serviceName, child] of Object.entries(childServices)) {
     if (child.killed || child.exitCode !== null) {
       deadServices.push(serviceName);
     }
   }
-  
+
   deadServices.forEach(serviceName => {
-    console.log(`[service-manager] Cleaning up dead service: ${serviceName}`);
-    delete childServices[serviceName];
-    delete childServiceMeta[serviceName];
-    
-    // Free the port using port manager
     const meta = childServiceMeta[serviceName];
-    if (meta && meta.port) {
-      portManager.releasePort(meta.port, serviceName);
-    }
+    delete childServices[serviceName];
+    if (meta && meta.port) portManager.releasePort(meta.port, serviceName);
   });
-  
-  console.log(`[service-manager] Cleanup completed: ${deadServices.length} dead services removed`);
+
+  if (deadServices.length > 0) queuePersistServiceState();
 }
 
 // Start child service process
@@ -370,6 +501,7 @@ export async function startChildService(internalServiceName, scriptPath, portPar
   const journeyType = env.JOURNEY_TYPE || '';
   const createdByUserEmail = String(env.CREATED_BY_USER_EMAIL || '').trim().toLowerCase();
   const createdByUserName = String(env.CREATED_BY_USER_NAME || '').trim();
+  const isAgenticRuntime = env.RUNTIME === 'python-langgraph';
   
   // dynatraceServiceName: clean base name for Dynatrace service entity (DT_TAGS carry company/journey context)
   const dynatraceServiceName = env.DYNATRACE_SERVICE_NAME || env.BASE_SERVICE_NAME || (env.STEP_NAME ? getServiceNameFromStep(env.STEP_NAME) : null) || String(internalServiceName).split('-')[0] || internalServiceName;
@@ -392,18 +524,15 @@ export async function startChildService(internalServiceName, scriptPath, portPar
     
     // Resolve otel.cjs path relative to project root for OTel initialization in child processes
     const otelBootstrap = path.resolve(__dirname, '..', 'otel.cjs');
-    // Child step services should be OneAgent-only to avoid duplicate service entities
-    // (Web request + Unified service) with the same name.
-    const disableChildOtel = true;
-    const spawnArgs = (!disableChildOtel && fs.existsSync(otelBootstrap))
+    // Child services need OTel bootstrap for trace export and incoming trace context.
+    // OneAgent remains responsible for native HTTP/BizEvent capture on /process.
+    const disableChildOtel = false;
+    const spawnArgs = isAgenticRuntime
+      ? ['-m', 'uvicorn', 'langgraph_step_service:app', '--host', '0.0.0.0', '--port', String(port)]
+      : (!disableChildOtel && fs.existsSync(otelBootstrap))
       ? [`--require`, otelBootstrap, `--title=${dynatraceServiceName}`, scriptPath, dynatraceServiceName]
       : [`--title=${dynatraceServiceName}`, scriptPath, dynatraceServiceName];
     const inheritedEnv = { ...process.env };
-    for (const key of Object.keys(inheritedEnv)) {
-      if (key.startsWith('OTEL_')) {
-        delete inheritedEnv[key];
-      }
-    }
     const childMaxOldSpaceMb = Math.max(64, parseInt(process.env.CHILD_SERVICE_MAX_OLD_SPACE_MB || '128', 10));
     let existingNodeOpts = String(inheritedEnv.NODE_OPTIONS || '');
     if (existingNodeOpts.includes('otel.cjs')) {
@@ -415,14 +544,26 @@ export async function startChildService(internalServiceName, scriptPath, portPar
       .trim();
     inheritedEnv.NODE_OPTIONS = `${existingNodeOpts} --max-old-space-size=${childMaxOldSpaceMb}`.trim();
 
-    const child = spawn('node', spawnArgs, {
-      cwd: spawnCwd,
+    const venvPython = path.join(__dirname, '..', '.venv', 'bin', 'python');
+    const venvHasUvicorn = fs.existsSync(venvPython) && (() => {
+      try {
+        execSync(`${JSON.stringify(venvPython)} -c "import uvicorn"`, { stdio: 'ignore' });
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    const pythonExecutable = process.env.PYTHON_BIN || (venvHasUvicorn ? venvPython : 'python3');
+    const child = spawn(isAgenticRuntime ? pythonExecutable : 'node', spawnArgs, {
+      cwd: isAgenticRuntime ? path.join(__dirname, '..', 'python-agent') : spawnCwd,
       env: { 
         ...inheritedEnv,
         SERVICE_NAME: dynatraceServiceName, 
         FULL_SERVICE_NAME: internalServiceName,
         PORT: port,
         MAIN_SERVER_PORT: process.env.PORT || '8080',
+        // Force unbuffered stdio so shutdown/flush logging isn't lost when the process is killed shortly after
+        ...(isAgenticRuntime ? { PYTHONUNBUFFERED: '1' } : {}),
         // Company context for business observability
         COMPANY_NAME: companyName,
         DOMAIN: domain,
@@ -439,12 +580,71 @@ export async function startChildService(internalServiceName, scriptPath, portPar
         // This is what OneAgent uses for service detection/naming
         DT_APPLICATION_ID: dynatraceServiceName,
         
-        // 🔑 DT_CUSTOM_PROP: Adds custom metadata properties to the service
-        DT_CUSTOM_PROP: `dtServiceName=${dynatraceServiceName} companyName=${companyName} domain=${domain} industryType=${industryType} journeyType=${journeyType || 'unknown'} stepName=${stepName || 'unknown'}`,
+        // 🔑 DT_CUSTOM_PROP: Space-separated key=value pairs for OneAgent process metadata.
+        DT_CUSTOM_PROP: (() => {
+          const svc = String(dynatraceServiceName || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+          const company = String(companyName || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+          const dom = String(domain || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+          const industry = String(industryType || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+          const journey = String(journeyType || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+          const step = String(stepName || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+          return [
+            `dtServiceName=${svc}`,
+            `companyName=${company}`,
+            `domain=${dom}`,
+            `industryType=${industry}`,
+            `journeyType=${journey}`,
+            `stepName=${step}`,
+          ].join(' ');
+        })(),
         
-        // 🏷️ DT_TAGS: Space-separated key=value pairs for Dynatrace tags.
-        // Keep both legacy and canonical keys so existing dashboard filters continue to work.
-        DT_TAGS: `company=${companyName.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()} companyName=${companyName.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()} service=${dynatraceServiceName.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()} app=bizobs-journey environment=ace-box industry=${industryType.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()} industryType=${industryType.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()} domain=${domain.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()} journey-type=${(journeyType || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()} journeyType=${(journeyType || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()} journey-detail=${(env.JOURNEY_DETAIL || stepName || 'unknown_journey').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()} stepName=${(stepName || 'unknown_step').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`,
+        // 🏷️ DT_TAGS: Space-separated tags for Dynatrace. Include [Environment]
+        // context keys used by existing Services deep-links and legacy key=value tags.
+        DT_TAGS: (() => {
+          const companyTag = companyName.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const serviceTag = dynatraceServiceName.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+          const industryTag = industryType.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const domainTag = domain.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const journeyTypeTag = (journeyType || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const journeyDetailTag = (env.JOURNEY_DETAIL || stepName || 'unknown_journey').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const stepTag = (stepName || 'unknown_step').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          return [
+            `[Environment]company:${companyTag}`,
+            `[Environment]journey-type:${journeyTypeTag}`,
+            'app=bizobs-journey',
+            'environment=ace-box',
+            `company=${companyTag}`,
+            `companyName=${companyTag}`,
+            `service=${serviceTag}`,
+            `industry=${industryTag}`,
+            `industryType=${industryTag}`,
+            `domain=${domainTag}`,
+            `journey-type=${journeyTypeTag}`,
+            `journeyType=${journeyTypeTag}`,
+            `journey-detail=${journeyDetailTag}`,
+            `stepName=${stepTag}`,
+            `primary_tags.company=${companyTag}`,
+            `primary_tags.journey_type=${journeyTypeTag}`,
+            `primary_tags.domain=${domainTag}`,
+            `primary_tags.industry=${industryTag}`,
+          ].join(' ');
+        })(),
+
+        // Primary Grail tags (latest Dynatrace model) via OTel resource attributes.
+        OTEL_RESOURCE_ATTRIBUTES: env.OTEL_RESOURCE_ATTRIBUTES || (() => {
+          const companyTag = String(companyName || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const journeyTypeTag = String(journeyType || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const domainTag = String(domain || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const industryTag = String(industryType || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const serviceTag = String(dynatraceServiceName || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+          return [
+            `service.name=${serviceTag}`,
+            `primary_tags.company=${companyTag}`,
+            `primary_tags.journey_type=${journeyTypeTag}`,
+            `primary_tags.domain=${domainTag}`,
+            `primary_tags.industry=${industryTag}`,
+          ].join(',');
+        })(),
         
         // 📦 DT_RELEASE_*: Release tracking metadata
         DT_RELEASE_PRODUCT: 'BizObs-Demonstrator',
@@ -466,19 +666,38 @@ export async function startChildService(internalServiceName, scriptPath, portPar
         DT_LOGICAL_SERVICE_NAME: dynatraceServiceName,
         DT_APPLICATION_NAME: dynatraceServiceName,
         DT_PROCESS_GROUP_NAME: dynatraceServiceName,
-        // Prevent OTLP service-only entities for child step services.
-        OTEL_SDK_DISABLED: 'true',
-        OTEL_TRACES_EXPORTER: 'none',
+        // Node children export traces through otel.cjs; Python agentic children
+        // configure their own exporter in langgraph_agent_service.py.
+        OTEL_SDK_DISABLED: 'false',
+        OTEL_TRACES_EXPORTER: isAgenticRuntime ? 'otlp' : (env.OTEL_TRACES_EXPORTER || 'otlp'),
+        // The parent server may intentionally use always_off; child journeys
+        // must sample their spans for trace and BizEvent correlation.
+        OTEL_TRACES_SAMPLER: 'always_on',
         OTEL_METRICS_EXPORTER: 'none',
         OTEL_LOGS_EXPORTER: 'none',
+        OTEL_SERVICE_NAME: isAgenticRuntime ? dynatraceServiceName : undefined,
         OTEL_EXPORTER_OTLP_ENDPOINT: '',
         OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: '',
         OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: '',
         OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: '',
-        OTEL_RESOURCE_ATTRIBUTES: '',
+        OTEL_RESOURCE_ATTRIBUTES: env.OTEL_RESOURCE_ATTRIBUTES || (() => {
+          const companyTag = String(companyName || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const journeyTypeTag = String(journeyType || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const domainTag = String(domain || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const industryTag = String(industryType || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+          const serviceTag = String(dynatraceServiceName || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_').toLowerCase();
+          return [
+            `service.name=${serviceTag}`,
+            `primary_tags.company=${companyTag}`,
+            `primary_tags.journey_type=${journeyTypeTag}`,
+            `primary_tags.domain=${domainTag}`,
+            `primary_tags.industry=${industryTag}`,
+          ].join(',');
+        })(),
         OTEL_NODE_RESOURCE_DETECTORS: 'none',
         OTEL_PROPAGATORS: 'tracecontext,baggage',
-        OTEL_TRACES_SAMPLER: 'always_off',
+        OTEL_TRACES_SAMPLER: 'always_on',
+        JOURNEY_NAME: env.JOURNEY_NAME || journeyType || 'unknown',
         ...env 
       },
       stdio: ['ignore', 'pipe', 'pipe']
@@ -491,9 +710,9 @@ export async function startChildService(internalServiceName, scriptPath, portPar
       // If stopService is handling cleanup (saving to dormant), skip this
       if (child._beingStopped) return;
       delete childServices[internalServiceName];
-      delete childServiceMeta[internalServiceName];
-      // Free up the port using port manager
+      // Metadata intentionally kept — auto-load uses it to restart the service.
       portManager.releasePort(port, internalServiceName);
+      queuePersistServiceState();
     });
     
     // Track startup time and metadata
@@ -507,6 +726,12 @@ export async function startChildService(internalServiceName, scriptPath, portPar
       industryType,
       journeyType: journeyType || '',
       journeyDetail: env.JOURNEY_DETAIL || journeyType || '',
+      // Must match desiredMeta.runtime in ensureServiceRunning's metaMismatch check.
+      // Omitting this caused it to default to 'node' on every re-check, which never
+      // equaled 'python-langgraph' for agentic services — forcing a false "context
+      // change" restart (kill + respawn) on every single subsequent call for the
+      // same service, producing EADDRINUSE crash-loops and lost service tracking.
+      runtime: env.RUNTIME || 'node',
       createdByUserEmail,
       createdByUserName,
       startTime: startTimeMs,
@@ -517,6 +742,7 @@ export async function startChildService(internalServiceName, scriptPath, portPar
       // Using the composed name here causes false context mismatches and restart churn.
       serviceKeyName: normalizeServiceIdentifier(env.BASE_SERVICE_NAME || dynatraceServiceName)
     };
+    queuePersistServiceState();
     return child;
     
   } catch (error) {
@@ -542,7 +768,7 @@ export async function ensureServiceRunning(stepName, companyContext = {}) {
     return { port: null, serviceName: null, blocked: true };
   }
   
-  console.log(`[service-manager] ensureServiceRunning called for step: ${stepName}`);
+  journeyLogger.log(`[service-manager] ensureServiceRunning called for step: ${stepName}`);
   
   // Use exact serviceName from payload if provided, otherwise auto-generate with context
   const stepContext = {
@@ -564,14 +790,19 @@ export async function ensureServiceRunning(stepName, companyContext = {}) {
   const createdByUserName = String(companyContext.createdByUserName || companyContext.userName || '').trim();
   const stepEnvName = companyContext.stepName || stepName;
   const category = stepContext.category || 'general';
+  const runtime = companyContext.runtime || 'node';
+  const readinessTimeout = Math.max(1000, Number(runtime === 'python-langgraph'
+    ? process.env.SERVICE_AGENTIC_READINESS_TIMEOUT_MS || 30000
+    : process.env.SERVICE_MANUAL_READINESS_TIMEOUT_MS || 15000) || 15000);
   
   // Create a unique service key per company and journey to prevent collisions at scale.
   // Format: service-company-journey
-  const internalServiceName = buildInternalServiceName(baseServiceName, companyName, journeyType);
+  const serviceRuntimeSuffix = runtime === 'python-langgraph' ? '-agentic' : '';
+  const internalServiceName = `${buildInternalServiceName(baseServiceName, companyName, journeyType)}${serviceRuntimeSuffix}`;
   // dynatraceServiceName: enforce collision-proof lowercase identity in Dynatrace.
   // Format: stepname-companyname-journeytype
   const dynatraceServiceName = internalServiceName;
-  console.log(`[service-manager] Journey-specific service name: ${internalServiceName} (base: ${baseServiceName}, company: ${companyName}, journey: ${journeyType || 'unknown'})`);
+  journeyLogger.log(`[service-manager] Journey-specific service name: ${internalServiceName} (base: ${baseServiceName}, company: ${companyName}, journey: ${journeyType || 'unknown'})`);
   
   const desiredMeta = {
     companyName,
@@ -579,6 +810,7 @@ export async function ensureServiceRunning(stepName, companyContext = {}) {
     industryType,
     journeyType,
     journeyDetail,
+    runtime,
     createdByUserEmail,
     createdByUserName,
     baseServiceName: dynatraceServiceName,
@@ -586,6 +818,7 @@ export async function ensureServiceRunning(stepName, companyContext = {}) {
     stepName: stepEnvName  // Include step name for UI display
   };
 
+  return withServiceKeyLock(internalServiceName, async function decide() {
   const existing = childServices[internalServiceName];
   const existingMeta = childServiceMeta[internalServiceName];
 
@@ -595,15 +828,16 @@ export async function ensureServiceRunning(stepName, companyContext = {}) {
     existingMeta.companyName !== desiredMeta.companyName ||
     String(existingMeta.journeyType || '').trim().toLowerCase() !== String(desiredMeta.journeyType || '').trim().toLowerCase() ||
     normalizeServiceIdentifier(existingMeta.serviceKeyName || existingMeta.baseServiceName || '') !== normalizeServiceIdentifier(desiredMeta.serviceKeyName || desiredMeta.baseServiceName || '') ||
+    (existingMeta.runtime || 'node') !== runtime ||
     existingMeta.domain !== desiredMeta.domain ||
     existingMeta.industryType !== desiredMeta.industryType
   );
 
-  console.log(`[service-manager] DEBUG: Service ${internalServiceName}, existing: ${!!existing}, meta: ${!!existingMeta}`);
+  journeyLogger.log(`[service-manager] DEBUG: Service ${internalServiceName}, existing: ${!!existing}, meta: ${!!existingMeta}`);
   if (existingMeta) {
-    console.log(`[service-manager] DEBUG: Existing meta:`, JSON.stringify(existingMeta));
-    console.log(`[service-manager] DEBUG: Desired meta:`, JSON.stringify(desiredMeta));
-    console.log(`[service-manager] DEBUG: Meta mismatch: ${metaMismatch}`);
+    journeyLogger.log(`[service-manager] DEBUG: Existing meta:`, JSON.stringify(existingMeta));
+    journeyLogger.log(`[service-manager] DEBUG: Desired meta:`, JSON.stringify(desiredMeta));
+    journeyLogger.log(`[service-manager] DEBUG: Meta mismatch: ${metaMismatch}`);
   }
 
   // If service exists and is still running AND context matches, return it immediately
@@ -614,7 +848,7 @@ export async function ensureServiceRunning(stepName, companyContext = {}) {
       if (!existingMeta.journeyType && journeyType) existingMeta.journeyType = journeyType;
       if (!existingMeta.journeyDetail && journeyDetail) existingMeta.journeyDetail = journeyDetail;
     }
-    console.log(`[service-manager] Service ${internalServiceName} already running (PID: ${existing.pid}), reusing existing instance for ${companyName}`);
+    journeyLogger.log(`[service-manager] Service ${internalServiceName} already running (PID: ${existing.pid}), reusing existing instance for ${companyName}`);
     // Return the port number
     return existingMeta?.port;
   }
@@ -656,9 +890,7 @@ export async function ensureServiceRunning(stepName, companyContext = {}) {
       console.log(`[service-manager] Service ${internalServiceName} not running, starting it for company: ${companyName}...`);
       // Try to start with existing service file, fallback to dynamic service
       const specificServicePath = path.join(__dirname, `${internalServiceName}.cjs`);
-      const dynamicServicePath = path.join(__dirname, 'runtime', 'dynamic-step-service.js');
-      // Create a per-service wrapper so the Node entrypoint filename matches the service name
-      const runnersDir = path.join(__dirname, '.dynamic-runners');
+      const stepWrapperPath = path.join(__dirname, 'runtime', 'step-wrapper.js');
       try {
         // Check if specific service exists
         if (fs.existsSync(specificServicePath)) {
@@ -674,13 +906,14 @@ export async function ensureServiceRunning(stepName, companyContext = {}) {
             BASE_SERVICE_NAME: baseServiceName,
             DYNATRACE_SERVICE_NAME: dynatraceServiceName,
             JOURNEY_TYPE: journeyType,
-            JOURNEY_DETAIL: companyContext.journeyDetail || journeyType || 'Unknown_Journey'
+            JOURNEY_DETAIL: companyContext.journeyDetail || journeyType || 'Unknown_Journey',
+            RUNTIME: runtime
           });
           const meta = childServiceMeta[internalServiceName];
           const allocatedPort = meta?.port;
           // Wait for service health endpoint to be ready before returning port
           if (allocatedPort) {
-            const ready = await isServiceReady(allocatedPort, 5000);
+            const ready = await isServiceReady(allocatedPort, readinessTimeout, runtime === 'python-langgraph' ? 'agentic-child-langgraph' : null);
             if (!ready) {
               console.error(`[service-manager] Service ${dynatraceServiceName} started but did not become ready on port ${allocatedPort}`);
               throw new Error(`Service ${dynatraceServiceName} not responding on port ${allocatedPort}`);
@@ -688,100 +921,18 @@ export async function ensureServiceRunning(stepName, companyContext = {}) {
           }
           return allocatedPort;
         } else {
-          // Ensure runners directory exists
-          if (!fs.existsSync(runnersDir)) {
-            fs.mkdirSync(runnersDir, { recursive: true });
-          }
           // ALLOCATE PORT BEFORE CREATING WRAPPER so we can include it in the wrapper
           // Use base service name for allocation; getServicePort composes the internal key.
           // Passing the already-composed dynatrace/internal name here causes double-compound
           // keys and breaks release matching (which leads to EADDRINUSE churn).
-          const allocatedPort = await getServicePort(stepEnvName, companyName, journeyType, baseServiceName);
+          const portServiceName = runtime === 'python-langgraph' ? `${baseServiceName}-agentic` : baseServiceName;
+          const allocatedPort = await getServicePort(stepEnvName, companyName, journeyType, portServiceName);
           if (!allocatedPort) {
             throw new Error(`Failed to allocate port for ${dynatraceServiceName}`);
           }
           console.log(`[service-manager] Pre-allocated port ${allocatedPort} for ${dynatraceServiceName}`);
-          
-          // Create/overwrite wrapper with service-specific entrypoint
-          // Each service gets its own subdirectory with a package.json so OneAgent
-          // detects a unique "Web application id" instead of using the parent's package.json name
-          const serviceDir = path.join(runnersDir, dynatraceServiceName);
-          if (!fs.existsSync(serviceDir)) {
-            fs.mkdirSync(serviceDir, { recursive: true });
-          }
-          // Write a per-service package.json — OneAgent reads this for Web application id
-          // Also sets "type": "commonjs" so .js wrappers work with require() and Dynatrace LiveDebugger
-          // IMPORTANT: name MUST match DT_APPLICATION_ID (PascalCase) to avoid duplicate services in Dynatrace
-          const wrapperPath = path.join(serviceDir, 'index.js');
-          // Ensure runner directory has commonjs package.json for LiveDebugger .js support
-          const runnerPkgJson = JSON.stringify({ name: dynatraceServiceName, version: '1.0.0', private: true, type: 'commonjs' }, null, 2);
-          fs.writeFileSync(path.join(serviceDir, 'package.json'), runnerPkgJson, 'utf-8');
-          const wrapperSource = `// Auto-generated wrapper for ${dynatraceServiceName}\n` +
-`process.env.SERVICE_NAME = ${JSON.stringify(dynatraceServiceName)};\n` +
-`process.env.FULL_SERVICE_NAME = ${JSON.stringify(internalServiceName)};\n` +
-`process.env.BASE_SERVICE_NAME = ${JSON.stringify(baseServiceName)};\n` +
-`process.env.STEP_NAME = ${JSON.stringify(stepEnvName)};\n` +
-`process.env.COMPANY_NAME = ${JSON.stringify(companyName)};\n` +
-`process.env.DOMAIN = ${JSON.stringify(domain)};\n` +
-`process.env.INDUSTRY_TYPE = ${JSON.stringify(industryType)};\n` +
-`process.env.CATEGORY = ${JSON.stringify(category)};\n` +
-`process.env.JOURNEY_TYPE = ${JSON.stringify(journeyType || 'unknown')};\n` +
-`process.env.PORT = ${JSON.stringify(String(allocatedPort))};\n` +
-`process.env.MAIN_SERVER_PORT = '8080';\n` +
-`process.title = process.env.SERVICE_NAME;\n` +
-`// Override argv[0] for Dynatrace process detection\n` +
-`if (process.argv && process.argv.length > 0) process.argv[0] = process.env.SERVICE_NAME;\n` +
-`\n` +
-`// ════════════════════════════════════════════════════════════\n` +
-`// DYNATRACE ONEAGENT - OFFICIAL ENVIRONMENT VARIABLES\n` +
-`// ════════════════════════════════════════════════════════════\n` +
-`\n` +
-`// 🔑 DT_APPLICATION_ID: Overrides package.json name for Web application id\n` +
-`// This is what OneAgent uses for service detection/naming (Web application id)\n` +
-`process.env.DT_APPLICATION_ID = process.env.SERVICE_NAME;\n` +
-`\n` +
-`// 🔑 DT_CUSTOM_PROP: Adds custom metadata properties to the service\n` +
-`process.env.DT_CUSTOM_PROP = 'dtServiceName=' + process.env.SERVICE_NAME + ' companyName=' + process.env.COMPANY_NAME + ' domain=' + process.env.DOMAIN + ' industryType=' + process.env.INDUSTRY_TYPE + ' journeyType=' + (process.env.JOURNEY_TYPE || 'unknown') + ' stepName=' + process.env.STEP_NAME;\n` +
-`\n` +
-`// 🏷️ DT_TAGS: Space-separated key=value pairs for Dynatrace tags (legacy + canonical keys)\n` +
-`process.env.DT_TAGS = 'company=' + process.env.COMPANY_NAME.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase() + ' companyName=' + process.env.COMPANY_NAME.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase() + ' service=' + process.env.SERVICE_NAME.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() + ' app=bizobs-journey environment=ace-box industry=' + process.env.INDUSTRY_TYPE.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase() + ' industryType=' + process.env.INDUSTRY_TYPE.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase() + ' domain=' + process.env.DOMAIN.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase() + ' journey-type=' + (process.env.JOURNEY_TYPE || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase() + ' journeyType=' + (process.env.JOURNEY_TYPE || 'unknown').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase() + ' journey-detail=' + (process.env.STEP_NAME || 'unknown_journey').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase() + ' stepName=' + (process.env.STEP_NAME || 'unknown_step').replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();\n` +
-`\n` +
-`// 📦 DT_RELEASE_*: Release tracking\n` +
-`process.env.DT_RELEASE_PRODUCT = 'BizObs-Demonstrator';\n` +
-`process.env.DT_RELEASE_STAGE = 'production';\n` +
-`process.env.DT_RELEASE_VERSION = '1.0.0';\n` +
-`\n` +
-`// 🔗 DT_CLUSTER_ID / DT_NODE_ID: Cluster and node identification\n` +
-`process.env.DT_CLUSTER_ID = process.env.SERVICE_NAME;\n` +
-`process.env.DT_NODE_ID = process.env.SERVICE_NAME + '-node';\n` +
-`\n` +
-`// Internal env vars for app-level code (NOT read by OneAgent)\n` +
-`process.env.DT_SERVICE_NAME = process.env.SERVICE_NAME;\n` +
-`process.env.DYNATRACE_SERVICE_NAME = process.env.SERVICE_NAME;\n` +
-`delete process.env.OTEL_SERVICE_NAME;\n` +
-`\n` +
-`// Override inherited parent values that would confuse OneAgent\n` +
-`process.env.DT_LOGICAL_SERVICE_NAME = process.env.SERVICE_NAME;\n` +
-`process.env.DT_APPLICATION_NAME = process.env.SERVICE_NAME;\n` +
-`process.env.DT_PROCESS_GROUP_NAME = process.env.SERVICE_NAME;\n` +
-`process.env.OTEL_SDK_DISABLED = 'true';\n` +
-`process.env.OTEL_TRACES_EXPORTER = 'none';\n` +
-`process.env.OTEL_METRICS_EXPORTER = 'none';\n` +
-`process.env.OTEL_LOGS_EXPORTER = 'none';\n` +
-`process.env.OTEL_EXPORTER_OTLP_ENDPOINT = '';\n` +
-`process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = '';\n` +
-`process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT = '';\n` +
-`process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = '';\n` +
-`process.env.OTEL_RESOURCE_ATTRIBUTES = '';\n` +
-`process.env.OTEL_NODE_RESOURCE_DETECTORS = 'none';\n` +
-`process.env.OTEL_TRACES_SAMPLER = 'always_off';\n` +
-`\n` +
-`console.log('[wrapper] DT_APPLICATION_ID=' + process.env.DT_APPLICATION_ID);\n` +
-`console.log('[wrapper] DT_CUSTOM_PROP=' + process.env.DT_CUSTOM_PROP);\n` +
-`require(${JSON.stringify(dynamicServicePath)}).createStepService(process.env.SERVICE_NAME, process.env.STEP_NAME);\n`;
-          fs.writeFileSync(wrapperPath, wrapperSource, 'utf-8');
-          console.log(`[service-manager] Starting dynamic service via wrapper: ${wrapperPath}`);
-          await startChildService(internalServiceName, wrapperPath, allocatedPort, { 
+          console.log(`[service-manager] Starting dynamic service via shared wrapper: ${stepWrapperPath}`);
+          await startChildService(internalServiceName, stepWrapperPath, allocatedPort, {
             STEP_NAME: stepEnvName,
             COMPANY_NAME: companyName,
             DOMAIN: domain,
@@ -792,12 +943,16 @@ export async function ensureServiceRunning(stepName, companyContext = {}) {
             BASE_SERVICE_NAME: baseServiceName,
             DYNATRACE_SERVICE_NAME: dynatraceServiceName,
             JOURNEY_TYPE: journeyType,
+            JOURNEY_NAME: companyContext.journeyName || journeyType || 'Unknown_Journey',
             JOURNEY_DETAIL: companyContext.journeyDetail || journeyType || stepName || 'Unknown_Journey',
-            _SERVICE_CWD: serviceDir
+            RUNTIME: runtime
           });
-          // Wait for service health endpoint to be ready before returning port
+          // Wait for service health endpoint to be ready before returning port.
+          // Python/agentic cold starts (heavy imports + Ollama connect) routinely take 15-25s,
+          // far longer than Node's cold start — a flat 5s here caused false "did not start"
+          // errors on nearly every fresh agentic journey.
           if (allocatedPort) {
-            const ready = await isServiceReady(allocatedPort, 5000);
+            const ready = await isServiceReady(allocatedPort, readinessTimeout, runtime === 'python-langgraph' ? 'agentic-child-langgraph' : null);
             if (!ready) {
               console.error(`[service-manager] Service ${dynatraceServiceName} started but did not become ready on port ${allocatedPort}`);
               throw new Error(`Service ${dynatraceServiceName} not responding on port ${allocatedPort}`);
@@ -833,8 +988,9 @@ export async function ensureServiceRunning(stepName, companyContext = {}) {
           portManager.releasePort(meta.port, internalServiceName);
           console.log(`[service-manager] Freed port ${meta.port} for unresponsive service ${internalServiceName}`);
         }
-        // Restart the service
-        return ensureServiceRunning(stepName, companyContext);
+        // Restart the service (recurse into the locked decision logic directly —
+        // NOT the outer ensureServiceRunning — to avoid deadlocking on our own lock)
+        return decide();
       }
     }
   }
@@ -842,6 +998,7 @@ export async function ensureServiceRunning(stepName, companyContext = {}) {
   // Return port number
   const meta = childServiceMeta[internalServiceName];
   return meta?.port;
+  });
 }
 
 // Get all running services
@@ -888,6 +1045,9 @@ export function recordServiceRequest(serviceName, responseTime, isError = false)
     }
   }
 }
+
+// Services are only made dormant by explicit user action — never by idle timeout.
+// stopIdleServices removed intentionally; do not restore it.
 
 /**
  * Get services grouped by company with detailed metrics
@@ -989,7 +1149,20 @@ function formatUptime(ms) {
 }
 
 // Stop all services and free all ports
-export async function stopAllServices() {
+export async function stopAllServices({ preserveDesiredState = false } = {}) {
+  if (preserveDesiredState) {
+    clearTimeout(persistStateTimer);
+    await persistStateQueue;
+    await persistServiceStateAtomic(SERVICE_STATE_FILE, buildServiceStateSnapshot());
+    for (const [serviceName, child] of Object.entries(childServices)) {
+      child._beingStopped = true;
+      child.kill('SIGTERM');
+      const meta = childServiceMeta[serviceName];
+      if (meta?.port) portManager.releasePort(meta.port, serviceName);
+    }
+    return;
+  }
+
   // First kill tracked services
   Object.values(childServices).forEach(child => {
     child.kill('SIGKILL');
@@ -1007,6 +1180,7 @@ export async function stopAllServices() {
     delete childServices[serviceName];
     delete childServiceMeta[serviceName];
   });
+  queuePersistServiceState();
   console.log(`[service-manager] 💤 Moved ${Object.keys(dormantServices).length} service(s) to dormant`);
   
   // NUCLEAR OPTION: Kill ALL journey services by name, including zombies from previous server restarts
@@ -1057,6 +1231,10 @@ export function stopCustomerJourneyServices() {
     delete childServices[serviceName];
     delete childServiceMeta[serviceName];
   });
+
+  if (stoppedCount > 0) {
+    queuePersistServiceState();
+  }
   
   console.log(`[service-manager] Stopped ${stoppedCount} customer journey services, preserved ${essentialServices.length} essential services`);
 }
@@ -1108,6 +1286,10 @@ export async function stopServicesForCompany(companyName) {
     // Clean up active tracking
     delete childServices[serviceName];
     delete childServiceMeta[serviceName];
+  }
+
+  if (stoppedCount > 0) {
+    queuePersistServiceState();
   }
 
   // Also kill any zombie services for this company using pkill
@@ -1187,6 +1369,7 @@ export async function stopService(serviceName) {
   // Clean up active tracking
   delete childServices[serviceName];
   delete childServiceMeta[serviceName];
+  queuePersistServiceState();
 }
 
 /**
@@ -1194,6 +1377,14 @@ export async function stopService(serviceName) {
  */
 export function getDormantServices() {
   return { ...dormantServices };
+}
+
+export function getDormantCompanyNames() {
+  return [...new Set(
+    Object.values(dormantServices)
+      .map((meta) => meta?.companyName)
+      .filter(Boolean)
+  )].sort((left, right) => left.localeCompare(right));
 }
 
 /**
@@ -1204,6 +1395,7 @@ export function clearDormantServices() {
   for (const key of Object.keys(dormantServices)) {
     delete dormantServices[key];
   }
+  queuePersistServiceState();
   console.log(`[service-manager] 🧹 Cleared ${count} dormant service(s)`);
   return count;
 }
@@ -1218,6 +1410,9 @@ export function clearDormantServicesForCompany(companyName) {
       delete dormantServices[key];
       count++;
     }
+  }
+  if (count > 0) {
+    queuePersistServiceState();
   }
   console.log(`[service-manager] 🧹 Cleared ${count} dormant service(s) for ${companyName}`);
   return count;

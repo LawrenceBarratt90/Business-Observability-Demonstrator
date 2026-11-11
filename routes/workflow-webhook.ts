@@ -6,11 +6,29 @@
 
 import { Router, Request, Response } from 'express';
 import { autoFix, type FixItRunResult } from '../agents/fixit/fixitAgent.js';
+import { findChaosFaultForResolvedProblem } from '../agents/fixit/chaosRecovery.js';
+import { getProblemDetails } from '../tools/dynatrace/dtTools.js';
+import { revertChaos } from '../agents/gremlin/gremlinAgent.js';
 import { createLogger } from '../utils/logger.js';
 import { sendDynatraceEvent } from '../utils/dtEventHelper.js';
 
 const log = createLogger('workflow-webhook');
 const router = Router();
+
+async function revertChaosAfterVerifiedResolution(problemId: string, result: FixItRunResult) {
+  if (!result.verified) return { reverted: false, reason: 'fix_not_verified' };
+  try {
+    const match = findChaosFaultForResolvedProblem(await getProblemDetails(problemId));
+    if (!match.fault) return { reverted: false, reason: match.reason };
+    const reverted = await revertChaos(match.fault.chaosId);
+    return { reverted, chaosId: match.fault.chaosId, reason: reverted ? 'problem_closed_and_fault_reverted' : 'fault_no_longer_active' };
+  } catch (err) {
+    log.warn('Could not revert chaos after verified workflow remediation; safety timer remains active', {
+      problemId, error: String(err),
+    });
+    return { reverted: false, reason: 'revert_check_failed' };
+  }
+}
 
 // ─── Types ────────────────────────────────────────────────────
 
@@ -188,6 +206,8 @@ router.post('/problem', async (req: Request, res: Response): Promise<void> => {
         message: 'Fix-It agent completed remediation',
         result: quickResult,
       };
+      const chaosRevert = await revertChaosAfterVerifiedResolution(problemId, quickResult);
+      (response as FixItWebhookResponse & { chaosRevert?: typeof chaosRevert }).chaosRevert = chaosRevert;
       
       res.json(response);
     } else {
@@ -202,11 +222,13 @@ router.post('/problem', async (req: Request, res: Response): Promise<void> => {
       res.json(response);
       
       // Continue processing in background
-      fixPromise.then((result) => {
+      fixPromise.then(async (result) => {
+        const chaosRevert = await revertChaosAfterVerifiedResolution(problemId, result);
         log.info('Workflow-triggered fix completed', {
           runId: result.runId,
           verified: result.verified,
           durationMs: result.totalDurationMs,
+          chaosRevert,
         });
       }).catch((err) => {
         log.error('Workflow-triggered fix failed', { error: String(err) });
@@ -276,12 +298,14 @@ router.post('/problem-with-davis', async (req: Request, res: Response): Promise<
     ]);
 
     if (quickResult) {
+      const chaosRevert = await revertChaosAfterVerifiedResolution(problemId, quickResult);
       res.json({
         success: true,
         runId: quickResult.runId,
         problemId: quickResult.problemId,
         message: 'Fix-It agent completed remediation',
         result: quickResult,
+        chaosRevert,
       });
     } else {
       res.json({
@@ -291,7 +315,14 @@ router.post('/problem-with-davis', async (req: Request, res: Response): Promise<
         message: 'Fix-It agent started - remediation in progress',
       });
       
-      fixPromise.catch((err) => {
+      fixPromise.then(async (result) => {
+        const chaosRevert = await revertChaosAfterVerifiedResolution(problemId, result);
+        log.info('Dynatrace Intelligence-enhanced workflow fix completed', {
+          runId: result.runId,
+          verified: result.verified,
+          chaosRevert,
+        });
+      }).catch((err) => {
         log.error('Dynatrace Intelligence-enhanced fix failed', { error: String(err) });
       });
     }

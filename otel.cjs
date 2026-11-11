@@ -98,7 +98,7 @@ if (process.env.DT_OTLP_ENDPOINT) {
 DT_API_TOKEN = process.env.DT_OTEL_TOKEN || "";
 
 // 2. Fill gaps from .dt-credentials.json (resolve relative to this file's directory, not cwd)
-const credentialsPath = require("path").resolve(__dirname, ".dt-credentials.json");
+const credentialsPath = process.env.DT_CREDENTIALS_FILE || require("path").resolve(process.env.BIZOBS_STATE_DIR || __dirname, ".dt-credentials.json");
 try {
   const creds = JSON.parse(fs.readFileSync(credentialsPath, "utf-8"));
   if (!DT_API_URL && creds.environmentUrl) {

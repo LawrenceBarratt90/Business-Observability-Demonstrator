@@ -1,0 +1,61 @@
+name: bizobs-container-canary
+services:
+  controller:
+    ports: !override
+      - "8080:8080"
+    env_file:
+      - ./.canary-secrets/local-production.env
+      - ./.canary-secrets/telemetry.env
+    environment:
+      BIZOBS_DEFAULT_POOLED_EXECUTION: "true"
+      OLLAMA_MODE: full
+      OLLAMA_ENDPOINT: http://model:11434
+      BIZOBS_AUTO_SERVICE_TAGS: "true"
+      BIZOBS_SMARTSCAPE_TOKEN_FILE: /run/secrets/dynatrace-smartscape-token
+    secrets:
+      - dynatrace-smartscape-token
+    volumes: !override
+      - local-controller-state:/app/state
+      - local-controller-memory:/app/memory
+      - local-controller-data:/app/data
+    restart: unless-stopped
+  scheduler:
+    environment:
+      PGDATABASE: bizobs_production
+      SCHEDULER_OTLP_ENDPOINT: http://collector:4318/v1/traces
+      SCHEDULER_STEP_HANDOFFS: "true"
+    restart: unless-stopped
+  manual-worker:
+    environment:
+      WORKER_FORWARD_URL: http://manual-worker:8090
+    restart: unless-stopped
+  agentic-worker:
+    environment:
+      WORKER_FORWARD_URL: http://agentic-worker:8092
+    restart: unless-stopped
+  model:
+    restart: unless-stopped
+  postgres:
+    restart: unless-stopped
+  event-publisher:
+    volumes: !override
+      - local-production-events:/app/state
+    restart: unless-stopped
+  collector:
+    restart: unless-stopped
+secrets:
+  dynatrace-smartscape-token:
+    file: ./.canary-secrets/dynatrace-smartscape-runtime-token
+volumes:
+  local-controller-state:
+    name: bizobs-local-controller-state
+    external: true
+  local-controller-memory:
+    name: bizobs-local-controller-memory
+    external: true
+  local-controller-data:
+    name: bizobs-local-controller-data
+    external: true
+  local-production-events:
+    name: bizobs-local-production-events
+    external: true

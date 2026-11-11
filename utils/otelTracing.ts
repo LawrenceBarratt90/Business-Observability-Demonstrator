@@ -150,6 +150,10 @@ export async function withAgentSpan<T>(
     attributes: {
       'ai.agent.name': agent,
       'ai.agent.operation': operation,
+      // DT AI Observability: marks this span as an AI agent interaction
+      'gen_ai.agent.name': agent,
+      'gen_ai.agent.type': 'bizobs-agent',
+      'gen_ai.system': 'bizobs',
       ...attributes,
     },
   }, async (span: Span) => {

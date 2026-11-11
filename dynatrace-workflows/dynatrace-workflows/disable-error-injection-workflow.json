@@ -1,123 +1,79 @@
 {
-  "title": "BizObs Self-Healing - Disable Error Injection",
-  "description": "Automatically disables error injection in BizObs when high error rates are detected",
-  "owner": "user@example.com",
+  "id": "07d8778b-be8f-484d-9863-88c8729c1e23",
+  "title": "BizObs Fix-It Agent — Autonomous Remediation - Copy",
+  "description": "Davis problem analysis invokes BizObs Fix-It; verified recovery reverts only the matching chaos fault, with the chaos timer as failsafe.",
+  "owner": "43d54e15-5169-4514-9dad-4fd491af40e3",
   "isPrivate": false,
   "trigger": {
     "eventTrigger": {
+      "filterQuery": "event.kind == \"DAVIS_PROBLEM\" AND event.status == \"ACTIVE\" AND matchesValue(event.status_transition, {\"CREATED\", \"UPDATED\", \"REOPENED\"}) AND (matchesValue(event.category, {\"AVAILABILITY\", \"ERROR\", \"SLOWDOWN\", \"RESOURCE_CONTENTION\", \"CUSTOM_ALERT\"}))",
+      "isActive": true,
       "triggerConfiguration": {
-        "type": "event",
+        "type": "davis-problem",
         "value": {
-          "query": "event.kind == \"DAVIS_PROBLEM\" AND event.status == \"OPEN\" AND affected_entity_types CONTAINS \"PROCESS_GROUP_INSTANCE\"",
-          "eventType": "events"
+          "analysisReady": false,
+          "categories": { "availability": true, "custom": true, "error": true, "resource": true, "slowdown": true },
+          "customFilter": "",
+          "entityTags": {},
+          "entityTagsMatch": null,
+          "onProblemClose": false,
+          "problemOpenDuration": null,
+          "severityThreshold": null,
+          "triggerOn": null,
+          "triggerOnUpdateFields": []
         }
       },
-      "filterQuery": "isNotNull(affected_entities) AND matchesValue(event.name, \"*error*\")"
+      "uniqueExpression": "{{ event()[\"event.id\"] }}-{{ \"open\" if event()[\"event.status\"] == \"ACTIVE\" else \"resolved\" }}-{{ event()[\"dt.davis.last_reopen_timestamp\"] }}"
     }
   },
   "tasks": {
-    "disable_error_injection": {
-      "name": "Disable Error Injection",
-      "description": "Calls BizObs API to disable errorInjectionEnabled flag",
-      "action": "dynatrace.automations:http-function",
-      "input": {
-        "method": "POST",
-        "url": "http://localhost:8080/api/remediation/feature-flag",
-        "headers": {
-          "Content-Type": "application/json"
+      "annotate_and_link_1": {
+        "name": "Annotate Problem",
+        "description": "Adds a neutral annotation to the active problem",
+        "action": "dynatrace.davis.problems:annotate-and-link",
+        "input": {
+          "annotationSource": "BizObs Fix-It workflow",
+          "eventDescription": "BizObs Fix-It is analyzing this problem and will report verified remediation.",
+          "eventName": "BizObs Fix-It investigation started",
+          "problemId": "{{ event()[\"event.id\"] }}"
         },
-        "payload": {
-          "flag": "errorInjectionEnabled",
-          "value": false,
-          "reason": "Automated remediation - High error rate detected in {{ event()[\"event.name\"] }}",
-          "problemId": "{{ event()[\"display_id\"] }}",
-          "triggeredBy": "dynatrace_workflow"
-        }
+        "position": { "x": -1, "y": 1 },
+        "predecessors": []
       },
-      "position": {
-        "x": 0,
-        "y": 1
-      },
-      "predecessors": []
-    },
-    "log_remediation": {
-      "name": "Log Remediation Action",
-      "description": "Sends confirmation event to Dynatrace",
-      "action": "dynatrace.automations:http-function",
-      "input": {
-        "method": "POST",
-        "url": "{{ result(\"disable_error_injection\")[\"body\"][\"eventDetails\"][\"url\"] }}",
-        "payload": {
-          "workflow": "self_healing_executed",
-          "action": "disable_error_injection",
-          "problem_id": "{{ event()[\"display_id\"] }}",
-          "timestamp": "{{ now() }}"
-        }
-      },
-      "position": {
-        "x": 0,
-        "y": 2
-      },
-      "predecessors": ["disable_error_injection"],
-      "conditions": {
-        "states": {
-          "disable_error_injection": "OK"
-        }
-      }
-    },
-    "wait_for_recovery": {
-      "name": "Wait 5 Minutes",
-      "description": "Allow time for system to recover",
-      "action": "dynatrace.automations:sleep",
-      "input": {
-        "duration": "300"
-      },
-      "position": {
-        "x": 0,
-        "y": 3
-      },
-      "predecessors": ["log_remediation"]
-    },
-    "check_problem_status": {
-      "name": "Check if Problem Resolved",
-      "description": "Query problem status",
-      "action": "dynatrace.automations:http-function",
-      "input": {
-        "method": "GET",
-        "url": "{{ DYNATRACE_ENVIRONMENT_URL }}/api/v2/problems/{{ event()[\"event.id\"] }}"
-      },
-      "position": {
-        "x": 0,
-        "y": 4
-      },
-      "predecessors": ["wait_for_recovery"]
-    },
-    "re_enable_if_resolved": {
-      "name": "Re-enable Error Injection",
-      "description": "Re-enable if problem is resolved",
-      "action": "dynatrace.automations:http-function",
-      "input": {
-        "method": "POST",
-        "url": "http://localhost:8080/api/remediation/feature-flag",
-        "headers": {
-          "Content-Type": "application/json"
+      "invoke_dynatrace_intelligence": {
+        "name": "Analyze Davis Problem",
+        "description": "Summarizes the problem using fields supplied by the Davis problem trigger",
+        "action": "dynatrace.davis.copilot.workflow.actions:davis-copilot",
+        "input": {
+          "autoTrim": true,
+          "config": "dynatrace",
+          "instruction": "Use only fields present in the Davis event. Do not infer a service entity field that is absent.",
+          "prompt": "Analyze this Davis problem using only the supplied event fields. Problem: {{ event()[\"display_id\"] }} — {{ event()[\"event.name\"] }}. Category: {{ event()[\"event.category\"] }}. Status: {{ event()[\"event.status\"] }}. Impact: {{ event()[\"dt.davis.impact_level\"] }}. Description: {{ event()[\"event.description\"] }}. Summarize likely cause and recommended remediation. Do not reference entity fields that are absent from the trigger.",
+          "supplementary": "Affected entity IDs: {{ event()[\"affected_entity_ids\"] }}\nDavis event IDs: {{ event()[\"dt.davis.event_ids\"] }}\nThe BizObs Fix-It webhook performs remediation. Do not recommend changing global error injection flags."
         },
-        "payload": {
-          "flag": "errorInjectionEnabled",
-          "value": true,
-          "reason": "Auto-recovery - Problem {{ event()[\"display_id\"] }} resolved, re-enabling error injection",
-          "problemId": "{{ event()[\"display_id\"] }}",
-          "triggeredBy": "dynatrace_workflow_recovery"
-        }
+        "position": { "x": 0, "y": 1 },
+        "predecessors": []
       },
-      "position": {
-        "x": 0,
-        "y": 5
-      },
-      "predecessors": ["check_problem_status"],
-      "conditions": {
-        "custom": "{{ result(\"check_problem_status\")[\"body\"][\"status\"] == \"CLOSED\" }}"
+      "call_ai_fixit_agent": {
+        "name": "Call BizObs Fix-It",
+        "description": "Starts Fix-It for the active Davis problem; verified recovery reverts only its matching chaos fault",
+        "action": "dynatrace.automations:http-function",
+        "input": {
+          "method": "POST",
+          "url": "http://BIZOBS_HOST_PRIVATE_IP:8080/api/workflow-webhook/problem",
+          "headers": { "Content-Type": "application/json" },
+          "payload": {
+            "problem_id": "{{ event()[\"display_id\"] }}",
+            "event_id": "{{ event()[\"event.id\"] }}",
+            "title": "{{ event()[\"event.name\"] }}",
+            "severity": "{{ event()[\"event.category\"] }}",
+            "status": "{{ event()[\"event.status\"] }}"
+          },
+          "failOnResponseCodes": [400, 401, 403, 500]
+        },
+        "position": { "x": 0, "y": 2 },
+        "predecessors": ["invoke_dynatrace_intelligence"],
+        "conditions": { "states": { "invoke_dynatrace_intelligence": "OK" } }
       }
     }
   }
-}

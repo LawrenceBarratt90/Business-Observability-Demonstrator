@@ -29,10 +29,25 @@ done
 
 RUN_AS_USER="${SUDO_USER:-$(id -un)}"
 RUN_AS_GROUP="$(id -gn "$RUN_AS_USER")"
-NODE_BIN="${NODE_BIN:-$(command -v node)}"
+
+# Resolve node as the target user so the service unit gets a valid binary path
+# even when this script is invoked from a sudo context where root's PATH differs.
+if [[ -n "${NODE_BIN:-}" ]]; then
+  : # caller already supplied explicit NODE_BIN
+elif [[ "$(id -un)" != "$RUN_AS_USER" ]]; then
+  NODE_BIN=$(su -l "$RUN_AS_USER" -c 'command -v node 2>/dev/null || true' 2>/dev/null || true)
+fi
+NODE_BIN="${NODE_BIN:-$(command -v node 2>/dev/null || true)}"
 
 if [[ -z "$NODE_BIN" ]]; then
-  echo "node is not available in PATH" >&2
+  echo "node is not available in PATH for user $RUN_AS_USER" >&2
+  echo "Make sure Node.js is installed and accessible to that user." >&2
+  exit 1
+fi
+
+# Ensure node binary is actually executable as the target user
+if ! su -l "$RUN_AS_USER" -c "test -x '$NODE_BIN'" 2>/dev/null; then
+  echo "node binary at $NODE_BIN is not executable by user $RUN_AS_USER" >&2
   exit 1
 fi
 
@@ -52,6 +67,7 @@ StartLimitBurst=20
 
 [Service]
 Type=simple
+PermissionsStartOnly=true
 User=$RUN_AS_USER
 Group=$RUN_AS_GROUP
 WorkingDirectory=$APP_DIR
@@ -66,7 +82,7 @@ Environment=PATH=$(dirname "$NODE_BIN"):/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=-$APP_DIR/.env
 ExecStartPre=/bin/bash $APP_DIR/scripts/self-heal.sh
 ExecStart=$NODE_BIN --max-old-space-size=768 --require ./otel.cjs server.js
-Restart=always
+Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=0
 OOMPolicy=continue
@@ -101,6 +117,13 @@ if [[ "$RESTART" == true ]]; then
   systemctl restart "$SERVICE_NAME"
 elif [[ "$START" == true ]]; then
   systemctl start "$SERVICE_NAME"
+fi
+
+# Fix ownership of the app directory if setup was run via sudo
+# so the service user can read/write the working directory.
+if [[ "$(stat -c '%U' "$APP_DIR")" != "$RUN_AS_USER" ]]; then
+  chown -R "${RUN_AS_USER}:${RUN_AS_GROUP}" "$APP_DIR"
+  echo "Fixed ownership of $APP_DIR → $RUN_AS_USER:$RUN_AS_GROUP"
 fi
 
 echo "Installed $SERVICE_NAME at $SYSTEMD_FILE"

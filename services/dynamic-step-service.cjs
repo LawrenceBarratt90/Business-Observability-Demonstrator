@@ -409,6 +409,10 @@ function normalizeDynatraceTags(activeServiceName, activeStepName) {
   tags = ensureTag(tags, 'domain', domain);
   tags = ensureTag(tags, 'journeyType', journeyType);
   tags = ensureTag(tags, 'stepName', step);
+  tags = ensureTag(tags, 'primary_tags.company', company);
+  tags = ensureTag(tags, 'primary_tags.journey_type', journeyType);
+  tags = ensureTag(tags, 'primary_tags.domain', domain);
+  tags = ensureTag(tags, 'primary_tags.industry', industry);
   process.env.DT_TAGS = tags.trim();
 }
 

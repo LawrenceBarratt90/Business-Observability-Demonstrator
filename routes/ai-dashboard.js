@@ -36,11 +36,36 @@ import {
   PROVEN_LAYOUT
 } from '../templates/dql/proven-dashboard-template.js';
 import { getBespokePrompt, getBespokeSections } from '../templates/dql/bespoke-prompts.js';
+import {
+  BIZOBS_FIELD_KNOWLEDGE,
+  DQL_SYNTAX_RULES,
+  DT_THRESHOLD_COLORS,
+  FIELD_CATALOG,
+  FOCUS_CATEGORY_MAP,
+} from './ai-dashboard-constants.js';
+import { runtimeConfig } from '../config/runtime-config.js';
 
 const router = express.Router();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const execFileAsync = promisify(execFile);
+const execFileRaw = promisify(execFile);
+
+// dtctl is invoked with --token <secret>; Node embeds the full command line in
+// the thrown error, which then reaches the UI. Redact tokens before rethrowing.
+const redactSecrets = (value) => String(value ?? '')
+  .replace(/dt0[a-z]\d+\.[A-Z0-9]+\.[A-Z0-9]+/g, 'dt0s**REDACTED**')
+  .replace(/(--token\s+)\S+/g, '$1**REDACTED**');
+
+const execFileAsync = async (...args) => {
+  try {
+    return await execFileRaw(...args);
+  } catch (error) {
+    for (const key of ['message', 'cmd', 'stderr', 'stdout']) {
+      if (typeof error?.[key] === 'string') error[key] = redactSecrets(error[key]);
+    }
+    throw error;
+  }
+};
 
 const SKILLS_PATH = path.join(__dirname, '../ai-agent-knowledge-base-main@c5ea8662910/knowledge-base/dynatrace/skills');
 const PROMPTS_PATH = path.join(__dirname, '../prompts');
@@ -49,251 +74,9 @@ const OLLAMA_ENDPOINT = process.env.OLLAMA_ENDPOINT || 'http://localhost:11434';
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'llama3.2:1b';
 
 // Respect OLLAMA_MODE — when 'disabled', skip all LLM calls and use templates only
-const OLLAMA_DISABLED = (process.env.OLLAMA_MODE || global.ollamaMode || 'full').toLowerCase() === 'disabled';
+const OLLAMA_DISABLED = (process.env.OLLAMA_MODE || runtimeConfig.ollamaMode || 'full').toLowerCase() === 'disabled';
 
 let promptTemplates = null;
-
-// ============================================================================
-// DQL ESSENTIALS — Syntax rules from Knowledge Base (injected into AI prompts)
-// Prevents common DQL mistakes that break dashboards
-// ============================================================================
-
-const DQL_SYNTAX_RULES = `
-DQL CRITICAL SYNTAX RULES (you MUST follow these):
-- WRONG: filter field in ["a", "b"]  →  RIGHT: filter in(field, "a", "b")  (no array literals in DQL)
-- WRONG: by: severity, status  →  RIGHT: by: {severity, status}  (multiple group fields need braces)
-- contains() is already case-insensitive — never wrap in toLower()
-- WRONG: matchesValue(stringField, "x")  →  RIGHT: contains(stringField, "x")  (matchesValue is for array fields like dt.tags ONLY)
-- WRONG: substring(field, 0, 200)  →  RIGHT: substring(field, from: 0, to: 200)  (use named params)
-- Variable refs in queries: $Var (single), array($Var) (multi-select), $Var:noquote (numbers)
-- Entity fields: use dt.entity.host, dt.entity.service (NOT entity.id)
-- entityName(dt.entity.service) to resolve ID→name
-- No time-range filters in tile queries — the dashboard UI time picker handles this automatically
-- Variable queries MUST return exactly 1 field (e.g., | fields entity.name)
-`.trim();
-
-// ============================================================================
-// BUSINESS OBSERVABILITY FIELD KNOWLEDGE
-// Injected into AI prompts so the model knows what data lives in bizevents
-// Source: ai-agent-knowledge-base + production dashboards
-// ============================================================================
-
-// ============================================================================
-// FIELD CATALOG: Comprehensive classification of every additionalfield.
-// Each field is categorized by data type, KPI category, visualization, and
-// DQL aggregation so the tile builder knows EXACTLY how to query and display it.
-// ============================================================================
-
-const FIELD_CATALOG = {
-  // ── REVENUE & FINANCIAL (numeric — sum/avg, singleValue/bar/area) ──
-  orderTotal:             { type: 'numeric', category: 'revenue',    label: '💰 Order Total',             agg: 'sum',  unit: '$',  viz: 'categoricalBarChart', kpi: true },
-  transactionValue:       { type: 'numeric', category: 'revenue',    label: '💰 Transaction Value',       agg: 'sum',  unit: '$',  viz: 'categoricalBarChart', kpi: true },
-  Price:                  { type: 'numeric', category: 'revenue',    label: '💲 Product Price',           agg: 'avg',  unit: '$',  viz: 'categoricalBarChart', kpi: false },
-  averageOrderValue:      { type: 'numeric', category: 'revenue',    label: '💵 Avg Order Value',         agg: 'avg',  unit: '$',  viz: 'singleValue',        kpi: true },
-  revenuePerCustomer:     { type: 'numeric', category: 'revenue',    label: '💵 Revenue per Customer',    agg: 'avg',  unit: '$',  viz: 'singleValue',        kpi: true },
-  profitMargin:           { type: 'numeric', category: 'revenue',    label: '📊 Profit Margin',           agg: 'avg',  unit: '%',  viz: 'categoricalBarChart', kpi: true },
-  discountApplied:        { type: 'numeric', category: 'revenue',    label: '🏷️ Discount Applied',        agg: 'avg',  unit: '$',  viz: 'categoricalBarChart', kpi: false },
-  taxAmount:              { type: 'numeric', category: 'revenue',    label: '🧾 Tax Amount',              agg: 'sum',  unit: '$',  viz: 'categoricalBarChart', kpi: false },
-  shippingCost:           { type: 'numeric', category: 'revenue',    label: '📦 Shipping Cost',           agg: 'avg',  unit: '$',  viz: 'categoricalBarChart', kpi: false },
-  annualRevenue:          { type: 'numeric', category: 'revenue',    label: '📈 Annual Revenue',          agg: 'avg',  unit: '$',  viz: 'singleValue',        kpi: true },
-  contractValue:          { type: 'numeric', category: 'revenue',    label: '📑 Contract Value',          agg: 'avg',  unit: '$',  viz: 'categoricalBarChart', kpi: true },
-
-  // ── CUSTOMER LIFETIME & GROWTH (numeric — avg, singleValue/bar) ──
-  customerLifetimeValue:  { type: 'numeric', category: 'customer',   label: '💎 Customer Lifetime Value', agg: 'avg',  unit: '$',  viz: 'categoricalBarChart', kpi: true },
-  lifetimeValue:          { type: 'numeric', category: 'customer',   label: '💎 Lifetime Value',          agg: 'avg',  unit: '$',  viz: 'categoricalBarChart', kpi: true },
-  upsellPotential:        { type: 'numeric', category: 'customer',   label: '📈 Upsell Potential',        agg: 'avg',  unit: '$',  viz: 'categoricalBarChart', kpi: false },
-  growthPotential:        { type: 'numeric', category: 'customer',   label: '🌱 Growth Potential',        agg: 'avg',  unit: '$',  viz: 'categoricalBarChart', kpi: false },
-  futureValue:            { type: 'numeric', category: 'customer',   label: '🔮 Future Value',            agg: 'avg',  unit: '$',  viz: 'categoricalBarChart', kpi: false },
-  acquisitionCost:        { type: 'numeric', category: 'customer',   label: '💸 Acquisition Cost',        agg: 'avg',  unit: '$',  viz: 'categoricalBarChart', kpi: false },
-  costPerAcquisition:     { type: 'numeric', category: 'customer',   label: '💸 Cost per Acquisition',    agg: 'avg',  unit: '$',  viz: 'categoricalBarChart', kpi: false },
-
-  // ── CONVERSION & ENGAGEMENT (numeric — avg, bar/line) ──
-  conversionProbability:  { type: 'numeric', category: 'conversion', label: '🎯 Conversion Probability',  agg: 'avg',  unit: '%',  viz: 'categoricalBarChart', kpi: true },
-  conversionRate:         { type: 'numeric', category: 'conversion', label: '🎯 Conversion Rate',         agg: 'avg',  unit: '%',  viz: 'categoricalBarChart', kpi: true },
-  engagementScore:        { type: 'numeric', category: 'conversion', label: '⚡ Engagement Score',        agg: 'avg',  unit: '',   viz: 'categoricalBarChart', kpi: false },
-  timeToConversion:       { type: 'numeric', category: 'conversion', label: '⏱️ Time to Conversion',      agg: 'avg',  unit: 's',  viz: 'categoricalBarChart', kpi: false },
-  sessionDuration:        { type: 'numeric', category: 'conversion', label: '⏱️ Session Duration',        agg: 'avg',  unit: 's',  viz: 'categoricalBarChart', kpi: false },
-  pageViews:              { type: 'numeric', category: 'conversion', label: '📄 Page Views',              agg: 'avg',  unit: '',   viz: 'categoricalBarChart', kpi: false },
-  purchaseFrequency:      { type: 'numeric', category: 'conversion', label: '🔄 Purchase Frequency',     agg: 'avg',  unit: '',   viz: 'categoricalBarChart', kpi: false },
-
-  // ── SATISFACTION & LOYALTY (numeric scores — avg, bar/table) ──
-  netPromoterScore:       { type: 'numeric', category: 'satisfaction', label: '😊 Net Promoter Score',    agg: 'avg',  unit: '',   viz: 'categoricalBarChart', kpi: true },
-  npsScore:               { type: 'numeric', category: 'satisfaction', label: '😊 NPS Score',             agg: 'avg',  unit: '',   viz: 'categoricalBarChart', kpi: true },
-  satisfactionRating:     { type: 'numeric', category: 'satisfaction', label: '⭐ Satisfaction Rating',   agg: 'avg',  unit: '',   viz: 'categoricalBarChart', kpi: true },
-  satisfactionScore:      { type: 'numeric', category: 'satisfaction', label: '⭐ Satisfaction Score',    agg: 'avg',  unit: '',   viz: 'categoricalBarChart', kpi: true },
-  retentionProbability:   { type: 'numeric', category: 'satisfaction', label: '🤝 Retention Probability', agg: 'avg',  unit: '%',  viz: 'categoricalBarChart', kpi: true },
-
-  // ── OPERATIONS & PERFORMANCE (numeric — avg/p90, bar/line) ──
-  processingTime:         { type: 'numeric', category: 'operations', label: '⏱️ Processing Time',        agg: 'avg',  unit: 'ms', viz: 'categoricalBarChart', kpi: true },
-  operationalCost:        { type: 'numeric', category: 'operations', label: '💸 Operational Cost',       agg: 'sum',  unit: '$',  viz: 'categoricalBarChart', kpi: false },
-  efficiencyRating:       { type: 'numeric', category: 'operations', label: '⚙️ Efficiency Rating',      agg: 'avg',  unit: '',   viz: 'categoricalBarChart', kpi: false },
-  resourceUtilization:    { type: 'numeric', category: 'operations', label: '📊 Resource Utilization',   agg: 'avg',  unit: '%',  viz: 'categoricalBarChart', kpi: false },
-
-  // ── RISK & COMPLIANCE (numeric — avg, bar/table) ──
-  complianceScore:        { type: 'numeric', category: 'risk',       label: '✅ Compliance Score',       agg: 'avg',  unit: '',   viz: 'categoricalBarChart', kpi: false },
-  seasonalImpact:         { type: 'numeric', category: 'risk',       label: '📅 Seasonal Impact',        agg: 'avg',  unit: '',   viz: 'categoricalBarChart', kpi: false },
-  marketShare:            { type: 'numeric', category: 'risk',       label: '📊 Market Share',           agg: 'avg',  unit: '%',  viz: 'categoricalBarChart', kpi: false },
-
-  // ── STRING DIMENSION FIELDS (categorical — countBy, donut/pie/bar) ──
-  deviceType:             { type: 'string',  category: 'channel',    label: '📱 Device Type',            viz: 'donutChart' },
-  browser:                { type: 'string',  category: 'channel',    label: '🌐 Browser',                viz: 'donutChart' },
-  location:               { type: 'string',  category: 'channel',    label: '📍 Location',               viz: 'pieChart' },
-  entryChannel:           { type: 'string',  category: 'channel',    label: '📡 Entry Channel',          viz: 'donutChart' },
-  channel:                { type: 'string',  category: 'channel',    label: '📡 Channel',                viz: 'donutChart' },
-  region:                 { type: 'string',  category: 'channel',    label: '🌍 Region',                 viz: 'pieChart' },
-  customerIntent:         { type: 'string',  category: 'segment',    label: '🎯 Customer Intent',        viz: 'donutChart' },
-  loyaltyStatus:          { type: 'string',  category: 'segment',    label: '⭐ Loyalty Status',         viz: 'donutChart' },
-  loyaltyTier:            { type: 'string',  category: 'segment',    label: '⭐ Loyalty Tier',           viz: 'donutChart' },
-  membershipStatus:       { type: 'string',  category: 'segment',    label: '🏅 Membership Status',      viz: 'donutChart' },
-  pricingTier:            { type: 'string',  category: 'segment',    label: '💎 Pricing Tier',           viz: 'donutChart' },
-  subscriptionLevel:      { type: 'string',  category: 'segment',    label: '📋 Subscription Level',     viz: 'donutChart' },
-  segment:                { type: 'string',  category: 'segment',    label: '👥 Customer Segment',       viz: 'pieChart' },
-  customerSegmentValue:   { type: 'string',  category: 'segment',    label: '👥 Segment Value',          viz: 'donutChart' },
-  marketSegment:          { type: 'string',  category: 'segment',    label: '🏢 Market Segment',         viz: 'pieChart' },
-  churnRisk:              { type: 'string',  category: 'risk_label', label: '⚠️ Churn Risk',             viz: 'donutChart' },
-  abandonmentRisk:        { type: 'string',  category: 'risk_label', label: '🚪 Abandonment Risk',       viz: 'donutChart' },
-  crossSellOpportunity:   { type: 'string',  category: 'risk_label', label: '🔄 Cross-Sell Opportunity', viz: 'donutChart' },
-  fraudRisk:              { type: 'string',  category: 'risk_label', label: '🛡️ Fraud Risk',             viz: 'donutChart' },
-  riskLevel:              { type: 'string',  category: 'risk_label', label: '⚠️ Risk Level',             viz: 'donutChart' },
-  securityRating:         { type: 'string',  category: 'risk_label', label: '🔒 Security Rating',        viz: 'donutChart' },
-  competitiveAdvantage:   { type: 'string',  category: 'market',     label: '🏆 Competitive Advantage',  viz: 'donutChart' },
-  competitorComparison:   { type: 'string',  category: 'market',     label: '⚔️ Competitor Comparison',  viz: 'donutChart' },
-  brandLoyalty:           { type: 'string',  category: 'market',     label: '❤️ Brand Loyalty',           viz: 'donutChart' },
-  expansionOpportunity:   { type: 'string',  category: 'market',     label: '🚀 Expansion Opportunity',  viz: 'donutChart' },
-  marketTrend:            { type: 'string',  category: 'market',     label: '📈 Market Trend',           viz: 'donutChart' },
-  Productname:            { type: 'string',  category: 'product',    label: '📦 Product Name',           viz: 'categoricalBarChart' },
-  ProductId:              { type: 'string',  category: 'product',    label: '🏷️ Product ID (SKU)',        viz: 'categoricalBarChart' },
-  ProductType:            { type: 'string',  category: 'product',    label: '📂 Product Type',           viz: 'donutChart' },
-};
-
-// Map prompt focus keywords to which field categories should be prioritized
-const FOCUS_CATEGORY_MAP = {
-  revenue:     ['revenue', 'customer', 'conversion', 'product'],
-  executive:   ['revenue', 'customer', 'satisfaction', 'conversion'],
-  operations:  ['operations', 'risk', 'risk_label', 'channel'],
-  customer:    ['customer', 'satisfaction', 'segment', 'conversion'],
-  performance: ['operations', 'conversion', 'channel'],
-  risk:        ['risk', 'risk_label', 'operations'],
-  marketing:   ['channel', 'segment', 'market', 'product', 'conversion'],
-  product:     ['product', 'revenue', 'conversion', 'segment'],
-};
-
-const BIZOBS_FIELD_KNOWLEDGE = `
-BUSINESS EVENT DATA MODEL (available in Grail via "fetch bizevents"):
-
-TOP-LEVEL FIELDS (json.*):
-  json.companyName    — Company/tenant (e.g. "Telecommunications", "Financial Services")
-  json.journeyType    — Journey type (e.g. "Purchase", "Broadband Signup", "Account Opening")
-  json.stepName       — Journey step name (e.g. "Browse Plans", "Enter Details", "Payment")
-  json.serviceName    — Linked Dynatrace service name (lowercase)
-  json.hasError       — Boolean error flag
-  event.kind          — Always "BIZ_EVENT" for business events
-  event.type          — Step name
-  event.category      — "Business Observability Demonstrator"
-
-ADDITIONAL FIELDS (additionalfields.* — flattened from JSON payload):
-  additionalfields.hasError         — Boolean: step had error
-  additionalfields.processingTime   — Numeric: processing time in ms
-  additionalfields.orderTotal       — Numeric: revenue/order value
-  additionalfields.errorMessage     — String: error message text
-  additionalfields.deviceType       — String: "Desktop", "Mobile", "Tablet"
-  additionalfields.browser          — String: browser name
-  additionalfields.region           — String: geographic region
-  additionalfields.channel          — String: acquisition channel
-  additionalfields.loyaltyTier      — String: customer loyalty tier
-  additionalfields.churnRisk        — String: churn risk label ("high", "medium", "low") — use countBy, NOT avg
-  additionalfields.abandonmentRisk  — String: abandonment risk label ("high", "medium", "low") — use countBy
-  additionalfields.fraudRisk        — String: fraud risk label ("high", "medium", "low") — use countBy
-  additionalfields.riskLevel        — String: risk level label — use countBy
-  additionalfields.npsScore         — Numeric: NPS score
-  additionalfields.netPromoterScore — Numeric: net promoter score (alias of npsScore)
-  additionalfields.satisfactionScore — Numeric: satisfaction score
-  additionalfields.satisfactionRating — Numeric: satisfaction rating (alias)
-  additionalfields.customerLifetimeValue — Numeric: customer lifetime value
-  additionalfields.conversionProbability — Numeric: conversion probability (0-1)
-  additionalfields.conversionRate   — Numeric: conversion rate percentage
-  additionalfields.engagementScore  — Numeric: engagement score
-  additionalfields.retentionProbability — Numeric: retention probability
-  additionalfields.planName         — String: selected plan/product name
-  additionalfields.planPrice        — Numeric: plan price
-  additionalfields.Productname      — String: product name
-  additionalfields.ProductId        — String: product ID
-  additionalfields.ProductType      — String: product type
-  additionalfields.subscriptionType — String: subscription type
-  additionalfields.paymentMethod    — String: payment method
-  additionalfields.segment          — String: customer segment
-  additionalfields.customerSegmentValue — String: customer segment value
-  additionalfields.marketSegment    — String: market segment
-  additionalfields.loyaltyStatus    — String: loyalty status label
-  additionalfields.membershipStatus — String: membership status
-  additionalfields.pricingTier      — String: pricing tier
-  additionalfields.subscriptionLevel — String: subscription level
-  additionalfields.transactionValue — Numeric: transaction monetary value
-  additionalfields.Price            — Numeric: item price
-  additionalfields.averageOrderValue — Numeric: average order value
-  additionalfields.revenuePerCustomer — Numeric: revenue per customer
-  additionalfields.profitMargin     — Numeric: profit margin percentage
-  additionalfields.annualRevenue    — Numeric: annual revenue
-  additionalfields.contractValue    — Numeric: contract monetary value
-  additionalfields.operationalCost  — Numeric: operational cost
-  additionalfields.acquisitionCost  — Numeric: customer acquisition cost
-  additionalfields.sessionDuration  — Numeric: session duration ms
-  additionalfields.pageViews        — Numeric: page view count
-  additionalfields.purchaseFrequency — Numeric: purchase frequency
-  additionalfields.location         — String: user location
-  additionalfields.entryChannel     — String: entry channel
-  additionalfields.customerIntent   — String: customer intent label
-
-GOLDEN SIGNAL METRICS (Dynatrace service-level, via "timeseries"):
-  dt.service.request.count          — Request count per service
-  dt.service.request.response_time  — Response time per service
-  dt.service.request.failure_count  — Failed request count per service
-
-DASHBOARD VARIABLES (always available in queries as $Variable):
-  $CompanyName  — Single-select: filters json.companyName
-  $JourneyType  — Multi-select: filters json.journeyType (use: in(json.journeyType, $JourneyType))
-  $Step         — Multi-select: filters json.stepName
-  $Service      — Multi-select: filters linked Dynatrace services
-
-KEY QUERY PATTERNS:
-  Revenue:        summarize revenue = sum(additionalfields.orderTotal)
-  Success Rate:   summarize total = count(), successful = countIf(isNull(additionalfields.hasError) or additionalfields.hasError == false) | fieldsAdd rate = round((toDouble(successful)/toDouble(total))*100, decimals:2)
-  Error Rate:     summarize errors = countIf(additionalfields.hasError == true), total = count() | fieldsAdd rate = round((toDouble(errors)/toDouble(total))*100, decimals:2)
-  P90 Latency:    summarize p90 = percentile(additionalfields.processingTime, 90)
-  Time Series:    makeTimeseries success = countIf(isNull(additionalfields.hasError) or additionalfields.hasError == false), failed = countIf(additionalfields.hasError == true), bins:30
-  SLA Compliance: summarize total = count(), withinSLA = countIf(additionalfields.processingTime < 5000), by: {json.stepName} | fieldsAdd compliance = (withinSLA / total) * 100
-  Hourly Pattern: fieldsAdd hour = toString(getHour(timestamp)) | summarize Events = count(), by: {hour}
-  Heatmap:        fieldsAdd hour = formatTimestamp(timestamp, format: "HH") | summarize count = count(), by: {json.stepName, hour}
-  String Dim:     filter isNotNull(additionalfields.churnRisk) | summarize Count = count(), by: {additionalfields.churnRisk} | sort Count desc
-  Numeric KPI:    summarize value = sum(additionalfields.orderTotal) (use singleValue visualization)
-  Numeric byStep: summarize Value = avg(additionalfields.processingTime), by: {json.stepName} | sort Value desc
-
-IMPORTANT TYPE RULES:
-  - STRING fields (churnRisk, abandonmentRisk, fraudRisk, riskLevel, deviceType, loyaltyTier, segment, etc.)
-    → NEVER use avg(), sum(), percentile() — these return NULL for strings
-    → USE: summarize Count = count(), by: {additionalfields.fieldName}
-    → Visualize with: donutChart, pieChart, categoricalBarChart
-  - NUMERIC fields (orderTotal, processingTime, netPromoterScore, conversionProbability, etc.)
-    → USE: sum(), avg(), percentile(), min(), max()
-    → Visualize with: singleValue, categoricalBarChart, areaChart, table
-
-VISUALIZATION BEST PRACTICES:
-  singleValue  — Executive KPIs (one number: volume, rate, revenue)
-  table        — Step metrics, SLA compliance, error details (multi-row aggregations)
-  areaChart    — Volume over time, success vs failed trends (makeTimeseries)
-  lineChart    — Error rate trends, golden signals (timeseries)
-  donutChart   — Events by step proportional breakdown
-  categoricalBarChart — Events by step (bar), volume distribution
-  pieChart     — Hourly activity pattern
-  heatmap      — Step × Hour activity matrix
-`.trim();
-
-// Dynatrace theme-aware threshold colors (adapt to dark/light mode)
-const DT_THRESHOLD_COLORS = {
-  ideal: 'var(--dt-colors-charts-status-ideal-default, #2f6862)',
-  warning: 'var(--dt-colors-charts-status-warning-default, #eea53c)',
-  critical: 'var(--dt-colors-charts-status-critical-default, #c62239)'
-};
 
 // ============================================================================
 // DASHBOARD SCHEMA VALIDATION (v21)

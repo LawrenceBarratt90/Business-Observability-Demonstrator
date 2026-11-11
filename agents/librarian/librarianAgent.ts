@@ -23,6 +23,55 @@ const historyStore = new HistoryStore('events');
 // ─── Public API ───────────────────────────────────────────────
 
 /** Record a chaos/feature-flag injection event */
+export async function recordChaosPlanApproved(data: {
+  planId: string;
+  type: string;
+  target: string;
+  intensity: number;
+  durationMs: number;
+  reasoning?: string;
+  objectiveContext?: Record<string, unknown>;
+  approvedAt?: string;
+  relatedChaosId?: string;
+}): Promise<string> {
+  const id = data.planId;
+  const summary = `Approved chaos plan: ${data.type} on ${data.target} (${Math.max(1, Math.round(data.durationMs / 1000))}s, intensity ${data.intensity}/10)`;
+
+  const event: HistoryEvent = {
+    id,
+    timestamp: data.approvedAt || new Date().toISOString(),
+    agent: 'nemesis',
+    kind: 'chaos_plan_approved',
+    summary,
+    details: {
+      type: data.type,
+      target: data.target,
+      intensity: data.intensity,
+      durationMs: data.durationMs,
+      reasoning: data.reasoning,
+      objectiveContext: data.objectiveContext || {},
+    },
+    relatedIds: data.relatedChaosId ? [data.relatedChaosId] : undefined,
+  };
+
+  historyStore.append(event);
+  await vectorStore.add(id, summary, {
+    kind: 'chaos_plan_approved',
+    type: data.type,
+    target: data.target,
+    intensity: data.intensity,
+    durationMs: data.durationMs,
+  });
+
+  log.info('📚 Recorded approved chaos plan', {
+    id,
+    type: data.type,
+    target: data.target,
+  });
+  return id;
+}
+
+/** Record a chaos/feature-flag injection event */
 export async function recordChaosEvent(data: {
   chaosId: string;
   type: string;
@@ -51,6 +100,83 @@ export async function recordChaosEvent(data: {
   return id;
 }
 
+/** Record a semantic chaos pattern that successfully broke a business outcome. */
+export async function recordSemanticChaosPattern(data: {
+  chaosId: string;
+  businessObjective?: string;
+  journeyName?: string;
+  journeyType?: string;
+  stepName?: string;
+  target: string;
+  type: string;
+  faultType?: string;
+  targetField?: string;
+  impact?: string;
+  score?: number;
+  success?: boolean;
+  summary?: string;
+  evidence?: Record<string, unknown>;
+}): Promise<string> {
+  const id = `semantic-${data.chaosId}`;
+  const summary = data.summary || [
+    'Semantic chaos pattern learned:',
+    data.faultType || data.type,
+    'on',
+    data.target,
+    data.targetField ? `field=${data.targetField}` : '',
+    data.stepName ? `step=${data.stepName}` : '',
+  ].filter(Boolean).join(' ');
+
+  const event: HistoryEvent = {
+    id,
+    timestamp: new Date().toISOString(),
+    agent: 'nemesis',
+    kind: 'semantic_chaos_pattern',
+    summary,
+    details: {
+      chaosId: data.chaosId,
+      businessObjective: data.businessObjective,
+      journeyName: data.journeyName,
+      journeyType: data.journeyType,
+      stepName: data.stepName,
+      target: data.target,
+      type: data.type,
+      faultType: data.faultType,
+      targetField: data.targetField,
+      impact: data.impact,
+      score: data.score,
+      success: data.success,
+      ...(data.evidence || {}),
+    },
+    relatedIds: [data.chaosId],
+  };
+
+  historyStore.append(event);
+  await vectorStore.add(id, summary, {
+    kind: 'semantic_chaos_pattern',
+    chaosId: data.chaosId,
+    businessObjective: data.businessObjective || '',
+    journeyName: data.journeyName || '',
+    journeyType: data.journeyType || '',
+    stepName: data.stepName || '',
+    target: data.target,
+    type: data.type,
+    faultType: data.faultType || '',
+    targetField: data.targetField || '',
+    impact: data.impact || '',
+    score: typeof data.score === 'number' ? data.score : 0,
+    success: Boolean(data.success),
+  });
+
+  log.info('📚 Recorded semantic chaos pattern', {
+    chaosId: data.chaosId,
+    faultType: data.faultType || data.type,
+    target: data.target,
+    targetField: data.targetField,
+  });
+  return id;
+}
+
 /** Record a chaos revert (feature flag restored) */
 export async function recordChaosRevert(chaosId: string): Promise<void> {
   const event: HistoryEvent = {
@@ -65,6 +191,58 @@ export async function recordChaosRevert(chaosId: string): Promise<void> {
 
   historyStore.append(event);
   log.info('📚 Recorded chaos revert', { chaosId });
+}
+
+/** Record verification outcome for a chaos experiment phase (post-inject / post-rollback). */
+export async function recordChaosVerification(data: {
+  chaosId: string;
+  phase: 'post_inject' | 'post_rollback';
+  target: string;
+  scenario?: string;
+  score: number;
+  success: boolean;
+  summary: string;
+  evidence?: Record<string, unknown>;
+}): Promise<string> {
+  const id = `verify-${data.chaosId}-${data.phase}-${Date.now()}`;
+  const summary = `Chaos verification ${data.phase} for ${data.chaosId}: ${data.success ? 'PASS' : 'CHECK'} (${Math.round(data.score * 100)}%) — ${data.summary}`;
+
+  const event: HistoryEvent = {
+    id,
+    timestamp: new Date().toISOString(),
+    agent: 'nemesis',
+    kind: 'chaos_verified',
+    summary,
+    details: {
+      phase: data.phase,
+      target: data.target,
+      scenario: data.scenario,
+      score: data.score,
+      success: data.success,
+      summary: data.summary,
+      ...(data.evidence || {}),
+    },
+    relatedIds: [data.chaosId],
+  };
+
+  historyStore.append(event);
+  await vectorStore.add(id, summary, {
+    kind: 'chaos_verified',
+    chaosId: data.chaosId,
+    phase: data.phase,
+    target: data.target,
+    scenario: data.scenario || 'unknown',
+    success: data.success,
+    score: data.score,
+  });
+
+  log.info('📚 Recorded chaos verification', {
+    chaosId: data.chaosId,
+    phase: data.phase,
+    score: data.score,
+    success: data.success,
+  });
+  return id;
 }
 
 /** Record a Dynatrace problem detection */
@@ -393,8 +571,10 @@ Respond ONLY with valid JSON matching this schema.`,
 }
 
 export default {
+  recordChaosPlanApproved,
   recordChaosEvent, recordChaosRevert, recordProblem,
   recordDiagnosis, recordFix, recordFlagChange,
+  recordChaosVerification, recordSemanticChaosPattern,
   searchSimilar, getIncidentTimeline, getRecentHistory,
   getStats, generateLearning, analyzeHistory,
 };
