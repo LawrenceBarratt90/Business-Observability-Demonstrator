@@ -49,7 +49,7 @@
           "config": "dynatrace",
           "instruction": "Use only fields present in the Davis event. Do not infer a service entity field that is absent.",
           "prompt": "Analyze this Davis problem using only the supplied event fields. Problem: {{ event()[\"display_id\"] }} — {{ event()[\"event.name\"] }}. Category: {{ event()[\"event.category\"] }}. Status: {{ event()[\"event.status\"] }}. Impact: {{ event()[\"dt.davis.impact_level\"] }}. Description: {{ event()[\"event.description\"] }}. Summarize likely cause and recommended remediation. Do not reference entity fields that are absent from the trigger.",
-          "supplementary": "Affected entity IDs: {{ event()[\"affected_entity_ids\"] }}\nDavis event IDs: {{ event()[\"dt.davis.event_ids\"] }}\nThe BizObs Fix-It webhook performs remediation. Do not recommend changing global error injection flags."
+          "supplementary": "The BizObs Fix-It webhook performs remediation. Do not recommend changing global error injection flags."
         },
         "position": { "x": 0, "y": 1 },
         "predecessors": []
@@ -72,8 +72,7 @@
           "failOnResponseCodes": [400, 401, 403, 500]
         },
         "position": { "x": 0, "y": 2 },
-        "predecessors": ["invoke_dynatrace_intelligence"],
-        "conditions": { "states": { "invoke_dynatrace_intelligence": "OK" } }
+        "predecessors": []
       }
     }
   }
