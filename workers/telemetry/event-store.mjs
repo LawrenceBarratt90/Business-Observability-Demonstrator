@@ -16,6 +16,11 @@ export class EventOutbox {
         next_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS event_pending ON events(state, next_at);
       UPDATE events SET state='pending' WHERE state='inflight';`);
+    // Undelivered count and size are tracked in memory. Rescanning the table on every put()
+    // took ~13 s on a 200 MB outbox and blocked the publisher's only thread.
+    const open = this.database.prepare("SELECT count(*) AS count,coalesce(sum(length(CAST(body AS BLOB))),0) AS bytes FROM events WHERE state IN ('pending','inflight','failed')").get();
+    this.openCount = open.count;
+    this.openBytes = open.bytes;
   }
 
   put(event, traceparent) {
@@ -29,10 +34,12 @@ export class EventOutbox {
       return { duplicate: true };
     }
     const body = JSON.stringify(event);
-    const pending = this.database.prepare("SELECT count(*) AS count,coalesce(sum(length(CAST(body AS BLOB))),0) AS bytes FROM events WHERE state!='delivered'").get();
-    if (pending.count >= this.maxPending || pending.bytes + Buffer.byteLength(body) > this.maxPendingBytes) throw new Error('Event outbox capacity reached');
+    const size = Buffer.byteLength(body);
+    if (this.openCount >= this.maxPending || this.openBytes + size > this.maxPendingBytes) throw new Error('Event outbox capacity reached');
     this.database.prepare('INSERT INTO events(id,source,type,body,traceparent,created_at) VALUES(?,?,?,?,?,?)')
       .run(event.id, event.source, event.type, body, traceparent || null, Date.now());
+    this.openCount += 1;
+    this.openBytes += size;
     return { duplicate: false };
   }
 
@@ -44,7 +51,12 @@ export class EventOutbox {
   }
 
   delivered(id) {
+    const row = this.database.prepare('SELECT state,length(CAST(body AS BLOB)) AS size FROM events WHERE id=?').get(id);
     this.database.prepare("UPDATE events SET state='delivered',body='' WHERE id=?").run(id);
+    if (row && row.state !== 'delivered') {
+      this.openCount = Math.max(0, this.openCount - 1);
+      this.openBytes = Math.max(0, this.openBytes - row.size);
+    }
   }
 
   retry(id, attempts, permanent = false) {
@@ -55,6 +67,20 @@ export class EventOutbox {
 
   prune(now = Date.now()) {
     this.database.prepare("DELETE FROM events WHERE state='delivered' AND created_at<?").run(now - 24 * 60 * 60 * 1000);
+    // Permanently failed events are kept for a week for diagnosis, then dropped so they stop counting toward capacity.
+    const stale = this.database.prepare("SELECT count(*) AS count,coalesce(sum(length(CAST(body AS BLOB))),0) AS bytes FROM events WHERE state='failed' AND created_at<?")
+      .get(now - 7 * 24 * 60 * 60 * 1000);
+    if (stale.count) {
+      this.database.prepare("DELETE FROM events WHERE state='failed' AND created_at<?").run(now - 7 * 24 * 60 * 60 * 1000);
+      this.openCount = Math.max(0, this.openCount - stale.count);
+      this.openBytes = Math.max(0, this.openBytes - stale.bytes);
+    }
+  }
+
+  // Permanent failures in the last `windowMs`. retry() stamps next_at at failure time (plus backoff), so the
+  // (state, next_at) index answers this without scanning the table.
+  recentFailures(windowMs = 15 * 60 * 1000, now = Date.now()) {
+    return this.database.prepare("SELECT count(*) AS count FROM events WHERE state='failed' AND next_at>?").get(now - windowMs).count;
   }
 
   stats() {

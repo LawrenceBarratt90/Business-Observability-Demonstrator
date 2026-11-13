@@ -46,7 +46,9 @@ export function createEventPublisher({ store, authToken, deliver, concurrency = 
     const respond = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/health' && req.method === 'GET') {
       const counts = store.stats();
-      return respond(accepting && !counts.failed ? 200 : 503, { status: accepting ? 'running' : 'draining', counts });
+      // Healthy unless draining or events failed permanently in the last 15 minutes; old failures are reported in counts only.
+      const recentFailed = store.recentFailures();
+      return respond(accepting && !recentFailed ? 200 : 503, { status: accepting ? 'running' : 'draining', counts, recentFailed });
     }
     const provided = Buffer.from(String(req.headers.authorization || '').replace(/^Bearer /, ''));
     const expected = Buffer.from(authToken);
