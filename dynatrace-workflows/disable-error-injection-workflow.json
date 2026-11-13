@@ -69,7 +69,7 @@
             "severity": "{{ event()[\"event.category\"] }}",
             "status": "{{ event()[\"event.status\"] }}"
           },
-          "failOnResponseCodes": [400, 401, 403, 500]
+          "failOnResponseCodes": "400,401,403,500"
         },
         "position": { "x": 0, "y": 2 },
         "predecessors": []
