@@ -238,7 +238,10 @@ def create_agentic_worker(auth_token, send_event, executor=execute_step, telemet
                             'executionEngine': 'agentic', 'executionBackend': 'agentic-pool', 'chaosOutcome': True,
                             'chaosId': fields.get('chaosId'), 'chaosType': fields.get('chaosType'),
                             'chaosExpiresAt': fields.get('chaosExpiresAt'),
-                            'chaosTargetServiceId': fields.get('chaosTargetServiceId'), 'error': message}, dict(request.headers))
+                            'chaosTargetServiceId': fields.get('chaosTargetServiceId'), 'error': message,
+                            'rqBody': json.dumps({'hasError': True, 'companyName': job.journey['companyName'],
+                                'journeyType': job.journey['journeyType'], 'stepName': job.step['stepName']}),
+                            'rsBody': json.dumps(result, default=str)}, dict(request.headers))
                     else:
                         result = executor(payload)
                     result['executionId'] = job.executionId

@@ -214,7 +214,9 @@ def execute_step(payload: StepRequest) -> Dict[str, Any]:
             'genAiSystem': 'ollama',
             'genAiModel': MODEL_NAME,
             'additionalFields': payload.additionalFields,
-            'rqBody': json.dumps(payload.model_dump(), default=str),
+            # The OpenPipeline marks an event as an exception from json.hasError in rqBody; a runtime failure
+            # (model rejection, chaos) is not in the original request, so set it here.
+            'rqBody': json.dumps({**payload.model_dump(), **({'hasError': True} if (own_result or {}).get('status') == 'error' or parsed.get('status') == 'error' else {})}, default=str),
             'rsBody': json.dumps(own_result, default=str),
         }, trace_headers=bizevent_trace_headers)
 

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { buildInternalServiceName } from '../../lib/normalizers.js';
 import { createWorkerTelemetry } from './telemetry.js';
 import { createEventSink } from './event-sink.js';
+import { requestBodyForEvent } from './event-body.js';
 
 const require = createRequire(import.meta.url);
 const { mountStepService } = require('../../services/runtime/dynamic-step-service.js');
@@ -139,7 +140,7 @@ export function createManualWorker({ authToken, maxConcurrency = 8, maxHandlers 
               chaosOutcome: body.chaosOutcome === true, chaosId: body.chaosId, chaosType: body.chaosType,
               chaosExpiresAt: body.chaosExpiresAt, chaosTargetServiceId: body.chaosTargetServiceId,
               additionalFields: body.additionalFields || req.body.additionalFields,
-              rqBody: JSON.stringify(req.body), rsBody: JSON.stringify(body) },
+              rqBody: JSON.stringify(requestBodyForEvent(req.body, body, res.statusCode)), rsBody: JSON.stringify(body) },
           } });
         } catch {
           res.statusCode = 503;

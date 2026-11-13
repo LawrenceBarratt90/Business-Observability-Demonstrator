@@ -11,6 +11,7 @@ COPY --chown=node:node workers/manual/package.json /app/package.json
 COPY --chown=node:node workers/manual/server.js /app/workers/manual/server.js
 COPY --chown=node:node workers/manual/telemetry.js /app/workers/manual/telemetry.js
 COPY --chown=node:node workers/manual/event-sink.js /app/workers/manual/event-sink.js
+COPY --chown=node:node workers/manual/event-body.js /app/workers/manual/event-body.js
 COPY --chown=node:node services/runtime/ /app/services/runtime/
 COPY --chown=node:node utils/businessChaosCatalog.cjs /app/utils/businessChaosCatalog.cjs
 COPY --chown=node:node lib/normalizers.js /app/lib/normalizers.js
