@@ -97,3 +97,7 @@ data/field-repo.json
 
 __pycache__/
 *.pyc
+
+# Local tooling (dtctl is auto-downloaded on demand) and embedded repos
+.tools/
+dtctl-repo/
